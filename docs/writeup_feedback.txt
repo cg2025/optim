@@ -1,0 +1,28 @@
+Criteria
+
+
+For online job arrivals consider doing this:
+Batches of online arrivals and then solve the problem (wait for 10 jobs to arrive, then solve, then wait for next 10). Can talk about the trade off here between waiting for jobs to arrive when we leave the cluster not fully loaded and waiting to get better job placement in nodes.
+	⁃	purely dynamic arrivals evenly spaced out according to some distribution 
+	⁃	you forcibly batch by waiting for some time and then optimizing there
+	⁃	Tweak the model by adding the online algorithm, consider some robustification, 
+	⁃	Trade off waiting for job in batching time nodes (these will all help get extra points)
+
+Criteria
+	⁃	projects should reflect understanding of optimization 
+	⁃	reflects course knowledge (something that we did based on knowledge we gained)
+	⁃	Presentation stuff matters (easy to read, steer away from AI)
+	⁃	Good video (understand the problem, scope, methodology, high level interesting results in video) 
+	⁃	How much effort you put into project (good amount of work)
+	⁃	Easy points
+	⁃	       Sensitivity analysis could be added for more points 
+	⁃	    Baseline for comparison (greedy for online arrivals, something else for offline)
+	⁃	    Online arrivals: vary assumptions on problem inputs (order arrival) for sensitivity analysis 
+	⁃	Makes the results more interpretable 
+	⁃	Results not as important as your interpretation of results 
+
+Report
+Must have formulation, constraints, methods description, results, intro motivation 
+
+Slide deck is for 10 minutes but video is 5 minutes. Slide deck should be seen to supplement the report (dont need to overload the slides with words as the report will supplement)
+

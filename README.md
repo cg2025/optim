@@ -1,5 +1,5 @@
 # Phase 1: Offline GPU- and RAM-Aware Job Placement
-This project looks at how to pack a set of jobs onto a cluster while using as few nodes as possible. All jobs in an instance need to run at the same time, and each job has requirements for both GPUs and RAM. Multiple jobs can share a node, as long as their combined resource usage stays within its capacity.
+This project looks at how to pack a set of jobs onto a cluster while using as few nodes as possible. We model each job set as if all its jobs need to run at the same time. Multiple jobs can share a node as long as their combined GPU and RAM requests fit.
 
 We compare an exact integer linear programming (ILP) solution against four standard placement heuristics: First-Fit (FF), Best-Fit (BF), and their decreasing variants (FFD and BFD).
 
@@ -9,10 +9,11 @@ We use the `alibaba/clusterdata` repository, specifically `cluster-trace-gpu-v20
 This dataset is a good fit for the problem because it includes both job-level resource requests and actual node specifications.
 
 | What we need | Where it comes from |
+|---|---|
 | GPUs requested by each job | `openb_pod_list_default.csv` → `num_gpu` |
 | RAM requested by each job | `openb_pod_list_default.csv` → `memory_mib` |
 | Node GPU and RAM capacities | `openb_node_list_gpu_node.csv` → `gpu`, `memory_mib` |
-| Job start and end times | `creation_time` / `deletion_time` |
+| When a pod was created and deleted | `creation_time` / `deletion_time` |
 
 The node file contains 1,213 real nodes across 15 hardware types. The pod file contains 8,152 jobs, of which 7,064 request GPUs. Both CSVs are relatively small and are included in `data/`.
 
@@ -64,10 +65,10 @@ We implement the model in PuLP and solve it with HiGHS. The solver is given the 
 
 ## Heuristics (`placement/heuristics.py`)
 
-We compare four standard greedy approaches:
+First-Fit and Best-Fit process jobs in the order supplied by each workload. Snapshots preserve trace order. Random batches use the order returned by the random sampler.
 
-- First-Fit (FF): Process jobs in their original trace order. Place each job on the first existing node where it fits, opening a new node if necessary.
-- Best-Fit (BF): Also processes jobs in trace order, but chooses the node with the least normalized remaining capacity after placement:
+- **First-Fit (FF)** places each job on the first existing node where it fits, opening a new node if necessary.
+- **Best-Fit (BF)** chooses the feasible node with the smallest sum of remaining GPU and RAM shares after placement, opening a new node if necessary.
 
   \[
   \frac{G_{\text{free}}-g}{G}
@@ -97,10 +98,10 @@ We evaluate two node types from the trace. They represent two different resource
 
 We test the algorithms on two types of job sets:
 
-- Real snapshots: We take all GPU jobs running at each of the five busiest moments in the trace. These snapshots contain around 49–53 simultaneously running jobs, so they reflect actual cluster workloads.
+- **Trace snapshots.** We select five busy moments at least 60,000 seconds apart. Each contains 50–53 outstanding GPU requests before filtering by node type. We include a request from creation until deletion, so these snapshots also include jobs waiting to be scheduled.
 - Random samples: We generate random job sets of 25, 50, 100, 200, and 400 jobs, using three different random seeds for each size.
 
-Some jobs cannot fit on an empty node. We exclude these jobs and record their number in the `dropped` column. This only affects 8-GPU jobs in the V100M16 experiments, with at most four dropped jobs per instance.
+We exclude a job if its GPU or RAM request exceeds the capacity of one empty node of the chosen type. For example, `openb-pod-6810` requests 2 GPUs and 157 GiB of RAM. Its GPU request fits a V100M16 node, but its RAM request exceeds the 128 GiB limit. The `dropped` column records the number excluded in each case. In these runs, G2 had no exclusions and V100M16 had up to four per workload.
 
 We give the ILP a 120-second time limit and use four solver threads.
 
@@ -148,15 +149,13 @@ On G2 nodes, GPU capacity is the main constraint. Even with GPUs completely full
 
 3. Sorting jobs by size can actually make things worse.
 
-We initially expected FFD and BFD to improve on their regular versions, but the results show the opposite for most instances. Across the experiments, FFD and BFD use 92 and 74 additional nodes, respectively, compared with 24 additional nodes for FF.
-
-The issue is that sorting by dominant resource share tends to group similar jobs together. This can leave some nodes with RAM nearly full but GPUs underused, while others have the opposite problem. Processing jobs in their original trace order seems to mix different resource demands more naturally.
+The effect of sorting depends on the workload. On the five V100M16 snapshots, largest-first improved on trace order for both rules, reducing the mean from 15.2 to 14.6 nodes. On the V100M16 batches sampled at size 400, First-Fit averaged 111 nodes in random sample order and 123 after sorting by size. These larger runs compare largest-first with a random ordering of the same jobs.
 
 4. The exact ILP becomes harder as the number of jobs grows.
 
 The two-resource formulation scales less well than the GPU-dominated case. At 400 jobs, the model has around 38,000 binary variables. Even with a 120-second time limit, the solver does not improve on the initial First-Fit warm start, and the remaining gap to the proven lower bound is around 6–9%.
 
-For smaller instances, particularly those with around 100 jobs or fewer, the ILP solves much more comfortably. It also solves all five real concurrent snapshots to optimality. This suggests that exact optimization is practical for workloads around the size of the real snapshots, even if it becomes more challenging for much larger job sets.
+For smaller instances, particularly those with around 100 jobs or fewer, the ILP solves much more comfortably. It finds a proven optimum for all five snapshots of outstanding requests. This suggests that exact optimization is practical for workloads around the size of the real snapshots, even if it becomes more challenging for much larger job sets.
 
 ## Caveats and limitations
 
