@@ -1,0 +1,7 @@
+cohort,workload,cases,improved,mean_nodes_saved,source
+Marconi100-V100,batch,50,50,6.280000,new-traces/marconi-followup/cases.csv
+Marconi100-V100,snapshot,24,0,0.000000,new-traces/marconi/Marconi100-V100/snapshot.csv
+PAI-P100,batch,50,50,5.260000,cross-trace/pai-sharing/extended/cases.csv
+PAI-P100,snapshot,24,11,1.041667,cross-trace/pai-sharing/extended/snapshots.csv
+Helios-Earth,batch,50,47,2.240000,new-traces/helios/Helios-Earth/batch.csv
+Helios-Earth,snapshot,24,10,0.875000,new-traces/helios/Helios-Earth/snapshot.csv

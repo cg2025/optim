@@ -1,191 +1,152 @@
-"""
-ILP for GPU- and RAM-aware job placement.
-
-The goal is to assign every job to a node while minimizing the
-total number of nodes used. Each node has a GPU limit and a RAM
-limit, so both resources need to be considered when placing jobs.
-
-We formulate this as a 2D vector bin-packing problem.
-
-Sets:
-    j = 1, ..., n       Jobs
-    k = 1, ..., K       Candidate nodes
-                        (K is the best heuristic's node count)
-
-Variables:
-    x_jk = 1 if job j is assigned to node k, else 0
-    y_k  = 1 if node k is used, else 0
-
-Objective:
-    Minimize the number of active nodes.
-
-Constraints:
-    Each job must be assigned to exactly one node.
-    Total GPU usage on a node cannot exceed its capacity.
-    Total RAM usage on a node cannot exceed its capacity.
-    A job can only be assigned to an active node.
-    Nodes are used in order to avoid equivalent solutions.
-    Job j can only be assigned to one of the first j nodes.
-    The number of active nodes must be at least the volume lower bound.
-"""
-
+"""Exact vector packing, grouping interchangeable jobs by resource request."""
+import math
+import re
+import tempfile
 import time
+import warnings
+from pathlib import Path
 
 import highspy
 import numpy as np
 import pulp
 
+from .heuristics import check, size_order
+
 
 class _HiGHSWarm(pulp.HiGHS):
-    """Extend the PuLP HiGHS interface to pass an initial solution to the solver."""
-
     def callSolver(self, lp):
-        vs = lp.variables()
-        if any(v.varValue is not None for v in vs):
-            sol = highspy.HighsSolution()
-            sol.col_value = [float(v.varValue or 0.0) for v in vs]
-            sol.value_valid = True
-            lp.solverModel.setSolution(sol)
-        lp.solverModel.run()
+        # PuLP 2.9 sets the highspy column indices during model construction.
+        variables = lp.variables()
+        indices = [v.index for v in variables]
+        status = lp.solverModel.setSolution(len(indices), np.asarray(indices, dtype=np.int32),
+                                            np.asarray([v.varValue for v in variables], dtype=float))
+        if status != highspy.HighsStatus.kOk:
+            raise RuntimeError(f"HiGHS rejected MIP start ({status})")
+        super().callSolver(lp)
 
 
-def solve_ilp(gpu, mem, G, M, K, lb, time_limit=60, threads=4, msg=False, warm_assign=None):
-    """
-    Find a minimum-node placement using an ILP.
-
-    Args:
-        gpu: GPU demand for each job.
-        mem: RAM demand for each job.
-        G: GPU capacity of each node.
-        M: RAM capacity of each node.
-        K: Maximum number of candidate nodes.
-        lb: Lower bound on the number of nodes required.
-        time_limit: Maximum solver runtime in seconds.
-        threads: Number of solver threads.
-        msg: Whether to print solver output.
-        warm_assign: Optional placement from a heuristic to use as
-                     an initial solution.
-
-    Returns the job-to-node assignment, number of nodes used,
-    solver status, lower bound, runtime, and model size.
-    """
-    n = len(gpu)
-
-    # Put larger jobs first. This also makes the symmetry-breaking
-    # constraints more useful.
-    order = np.lexsort((-mem / M, -gpu / G))
-    g, m = gpu[order], mem[order]
-    K = min(K, n)
-
-    prob = pulp.LpProblem("gpu_ram_placement", pulp.LpMinimize)
-
-    # y[k] indicates whether node k is used.
+def _model(demand, capacity, K, lb, start):
+    types, inverse, counts = np.unique(demand, axis=0, return_inverse=True, return_counts=True)
+    order = size_order(types, capacity)
+    groups = [np.flatnonzero(inverse == i) for i in order]
+    types, counts = types[order], counts[order]
+    # Label nodes by first appearance when visiting groups in order. No member
+    # of group i can need a label >= the number of jobs through group i.
+    widths = np.minimum(np.cumsum(counts), K)
+    prob = pulp.LpProblem("placement", pulp.LpMinimize)
     y = [pulp.LpVariable(f"y_{k}", cat="Binary") for k in range(K)]
-
-    # x[j,k] indicates whether job j is assigned to node k.
-    # Job j only considers the first j+1 nodes to reduce symmetry.
-    x = {
-        (j, k): pulp.LpVariable(f"x_{j}_{k}", cat="Binary")
-        for j in range(n)
-        for k in range(min(j + 1, K))
-    }
-
-    # Minimize the number of nodes that are switched on.
+    x = {}
+    for i, (t, count, width) in enumerate(zip(types, counts, widths)):
+        positive = t > 0
+        max_per_bin = min(int(count), int((capacity[positive] // t[positive]).min()))
+        for k in range(width):
+            x[i, k] = pulp.LpVariable(f"x_{i}_{k}", 0, max_per_bin, cat="Integer")
+        prob += pulp.lpSum(x[i, k] for k in range(width)) == int(count)
     prob += pulp.lpSum(y)
-
-    # Every job must be assigned exactly once.
-    for j in range(n):
-        prob += pulp.lpSum(
-            x[j, k] for k in range(min(j + 1, K))
-        ) == 1
-
+    prob += pulp.lpSum(y) >= lb
     for k in range(K):
-        # Only jobs j >= k can be assigned to node k.
-        on_k = [j for j in range(k, n)]
-
-        # Keep both resource requirements within the node's capacity.
-        prob += pulp.lpSum(
-            int(g[j]) * x[j, k] for j in on_k
-        ) <= int(G) * y[k]
-
-        prob += pulp.lpSum(
-            int(m[j]) * x[j, k] for j in on_k
-        ) <= int(M) * y[k]
-
-        # Jobs cannot be assigned to nodes that are switched off.
-        for j in on_k:
-            prob += x[j, k] <= y[k]
-
-        # Use lower-indexed nodes before opening additional ones.
+        for r, limit in enumerate(capacity):
+            prob += pulp.lpSum(int(types[i, r]) * x[i, k] for i in range(len(types))
+                               if k < widths[i]) <= int(limit) * y[k]
         if k + 1 < K:
             prob += y[k] >= y[k + 1]
 
-    # The solution cannot use fewer nodes than the volume lower bound.
-    prob += pulp.lpSum(y) >= lb
+    if start is not None:
+        check(start, demand, capacity)
+        labels = {}
+        for i, jobs in enumerate(groups):
+            bins = [labels.setdefault(start[j], len(labels)) for j in jobs]
+            freq = np.bincount(bins, minlength=widths[i])
+            if len(freq) != widths[i]:
+                raise ValueError("start exceeds candidate node count")
+            for k, value in enumerate(freq):
+                x[i, k].setInitialValue(int(value))
+        for k in range(K):
+            y[k].setInitialValue(int(k < len(labels)))
+    return prob, x, y, groups
 
-    if warm_assign is not None:
-        # Rename the heuristic's nodes based on the first job assigned
-        # to each one. This keeps the initial solution consistent with
-        # the symmetry-breaking constraints.
-        relabel = {}
-        for j in range(n):
-            relabel.setdefault(warm_assign[order[j]], len(relabel))
 
-        if len(relabel) <= K:
-            for (j, k), v in x.items():
-                v.setInitialValue(
-                    1 if relabel[warm_assign[order[j]]] == k else 0
-                )
+def _decode(x, y, groups, demand, capacity):
+    def integer(v):
+        val = v.value()
+        if val is None or not math.isfinite(val) or abs(val - round(val)) > 1e-5 or val < -1e-5:
+            raise ValueError("solver returned nonintegral counts")
+        return round(val)
 
-            for k in range(K):
-                y[k].setInitialValue(1 if k < len(relabel) else 0)
+    bins = [[] for _ in groups]
+    for (i, k), var in x.items():
+        count = integer(var)
+        if count:
+            if integer(y[k]) != 1:
+                raise ValueError("solver used an inactive node")
+            bins[i].extend([k] * count)
+    assign = np.empty(len(demand), dtype=int)
+    for jobs, labels in zip(groups, bins):
+        if len(jobs) != len(labels):
+            raise ValueError("solver did not assign each job exactly once")
+        assign[jobs] = labels
+    if check(assign, demand, capacity) != sum(integer(v) for v in y):
+        raise ValueError("solver objective differs from its occupied node count")
+    return assign
 
-    solver = _HiGHSWarm(msg=msg, timeLimit=time_limit, threads=threads)
 
-    # Solve and keep track of the actual wall-clock runtime.
-    t0 = time.perf_counter()
-    prob.solve(solver)
-    wall = time.perf_counter() - t0
+def solve_ilp(demand, capacity, K, lb, time_limit=8, threads=1, backend="highs", warm_assign=None):
+    """Solve the same model for either backend/start. Never substitute a greedy incumbent."""
+    begin = time.perf_counter()
+    if len(demand) == 0:
+        return dict(assign=np.empty(0, dtype=int), nodes=0, status="Optimal", bound=0,
+                    solve_s=0., time_s=0., n_vars=0, n_cons=0)
+    prob, x, y, groups = _model(demand, capacity, K, lb, warm_assign)
+    opts = dict(timeLimit=time_limit, threads=threads, gapRel=0)
+    bound = lb
+    if backend == "highs":
+        solver = (_HiGHSWarm if warm_assign is not None else pulp.HiGHS)(msg=False, **opts)
+        solve_begin = time.perf_counter()
+        prob.solve(solver)
+        solve_s = time.perf_counter() - solve_begin
+        h = prob.solverModel
+        status = h.modelStatusToString(h.getModelStatus())
+        info = h.getInfo()
+        feasible = info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
+        if math.isfinite(info.mip_dual_bound):
+            bound = max(lb, math.ceil(info.mip_dual_bound - 1e-6))
+        if h.getModelStatus() == highspy.HighsModelStatus.kTimeLimit:
+            status = "TimeLimit"
+    elif backend == "cbc":
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "cbc.log"
+            solver = pulp.PULP_CBC_CMD(**opts, msg=True, warmStart=warm_assign is not None, logPath=str(log))
+            solve_begin = time.perf_counter()
+            # msg=False plus logPath leaks a /dev/null handle in PuLP 2.9.
+            # With msg=True the only notice is that output goes to our log.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=r"`logPath` argument replaces `msg=1`.*",
+                                        category=UserWarning, module=r"pulp\.apis\.coin_api")
+                prob.solve(solver)
+            solve_s = time.perf_counter() - solve_begin
+            report = log.read_text()
+        # PuLP can map CBC's stopped-with-incumbent status to LpStatusOptimal.
+        # Check the termination message and incumbent independently.
+        status = ("TimeLimit" if "Stopped on time limit" in report
+                  else "Optimal" if "Result - Optimal solution found" in report else "UnknownCBCStatus")
+        feasible = (prob.sol_status in (pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible)
+                    and "No feasible solution found" not in report)
+        match = re.search(r"^Lower bound:\s+([-\d.]+)", report, re.MULTILINE)
+        if match:
+            # CBC prints this bound rounded to three decimal places.
+            bound = max(lb, math.ceil(float(match[1]) - 0.000501))
+    else:
+        raise ValueError(f"unknown solver {backend}")
 
-    # Get the final solver status.
-    h = prob.solverModel
-    ms = h.getModelStatus()
-
-    status = {
-        highspy.HighsModelStatus.kOptimal: "Optimal",
-        highspy.HighsModelStatus.kTimeLimit: "TimeLimit",
-    }.get(ms, h.modelStatusToString(ms))
-
-    # Convert the solution back to the original job order.
-    assign = np.full(n, -1, dtype=int)
-    for (j, k), v in x.items():
-        if v.value() is not None and v.value() > 0.5:
-            assign[order[j]] = k
-
-    # Only report a node count if every job received an assignment.
-    obj = (
-        int(round(sum(v.value() or 0 for v in y)))
-        if (assign >= 0).all()
-        else None
-    )
-
-    # Use HiGHS' best proven lower bound, but never go below
-    # the volume lower bound calculated before solving.
-    bound = max(
-        lb,
-        int(np.ceil(h.getInfo().mip_dual_bound - 1e-6))
-    )
-
-    # If optimality was proven, the objective is also the lower bound.
-    if obj is not None and status == "Optimal":
-        bound = obj
-
-    return {
-        "assign": assign,
-        "nodes": obj,
-        "status": status,
-        "bound": bound,
-        "time_s": wall,
-        "n_vars": len(x) + len(y),
-        "n_cons": len(prob.constraints),
-    }
+    if status not in ("Optimal", "TimeLimit"):
+        raise RuntimeError(f"{backend} ended with {status} on a known feasible model")
+    assign = _decode(x, y, groups, demand, capacity) if feasible else None
+    nodes = check(assign, demand, capacity) if feasible else None
+    if status == "Optimal":
+        if nodes is None:
+            raise RuntimeError("solver reported optimality without an incumbent")
+        bound = nodes
+    if bound > (K if nodes is None else nodes):
+        raise RuntimeError("solver lower bound exceeds verified upper bound")
+    return dict(assign=assign, nodes=nodes, status=status, bound=bound, solve_s=solve_s,
+                time_s=time.perf_counter() - begin, n_vars=len(x) + len(y), n_cons=len(prob.constraints))

@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+/tmp/
+
+# Local experiment runs. Published figures and tables are in results/stage-1/.
+/results/stage-1-expanded/
+/results/stage-1-scale/
+/results/stage-1-scale-other-models/
+/results/cross-trace/
+/results/new-traces/

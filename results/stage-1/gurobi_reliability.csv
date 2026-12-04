@@ -1,0 +1,7 @@
+kind,method,cases,search_time_limits,stalled_launches,cases_with_stalls,separate_remeasurements,excluded_wait_s,mean_measured_s,mean_including_stalls_s
+sample,gurobi_120,120,10,9.000000,5,4,540.254064,10.199897,14.702014
+sample,gurobi_30,120,10,4.000000,2,2,360.261526,2.680892,5.683072
+sample,gurobi_8,120,10,3.000000,2,1,204.169964,0.847783,2.549199
+snapshot,gurobi_120,48,0,7.000000,4,3,420.158445,0.169418,8.922719
+snapshot,gurobi_30,48,0,0.000000,0,0,0.000000,0.133772,0.133772
+snapshot,gurobi_8,48,0,1.000000,1,0,68.000000,0.135300,1.551967

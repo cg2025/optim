@@ -1,75 +1,67 @@
-"""Online / greedy 2-D (GPU, RAM) bin-packing heuristics.
-
-All return a list `assign` with assign[j] = node index of job j.
-"""
+"""Greedy vector bin packing. Columns are GPUs, RAM in MiB and CPU in millicores."""
 import numpy as np
 
 
-def _pack(gpu, mem, G, M, order, rule):
-    free_g, free_m = [], []
-    assign = np.full(len(gpu), -1, dtype=int)
+def size_order(demand, capacity):
+    shares = demand / capacity
+    return np.lexsort((-shares.sum(axis=1), -shares.max(axis=1)))
+
+
+def _pack(demand, capacity, decreasing, best):
+    if np.any(demand > capacity):
+        raise ValueError("job exceeds empty node capacity")
+    assign = np.empty(len(demand), dtype=int)
+    free = np.empty_like(demand)
+    used = 0
+    order = size_order(demand, capacity) if decreasing else range(len(demand))
     for j in order:
-        g, m = gpu[j], mem[j]
-        best, best_score = -1, None
-        for k in range(len(free_g)):
-            if free_g[k] >= g and free_m[k] >= m:
-                if rule == "first":
-                    best = k
-                    break
-                # best fit: node with least normalised leftover capacity after placement
-                score = (free_g[k] - g) / G + (free_m[k] - m) / M
-                if best_score is None or score < best_score:
-                    best, best_score = k, score
-        if best == -1:
-            free_g.append(G)
-            free_m.append(M)
-            best = len(free_g) - 1
-        free_g[best] -= g
-        free_m[best] -= m
-        assign[j] = best
+        candidates = np.flatnonzero((free[:used] >= demand[j]).all(axis=1))
+        if not candidates.size:
+            k = used
+            free[k] = capacity
+            used += 1
+        elif best:
+            scores = ((free[candidates] - demand[j]) / capacity).sum(axis=1)
+            k = candidates[scores.argmin()]
+        else:
+            k = candidates[0]
+        free[k] -= demand[j]
+        assign[j] = k
     return assign
 
 
-def _size_key(gpu, mem, G, M):
-    # decreasing by the dominant normalised resource, ties by the other one
-    a, b = gpu / G, mem / M
-    return np.lexsort((-(a + b), -np.maximum(a, b)))
+def first_fit(demand, capacity):
+    return _pack(demand, capacity, decreasing=False, best=False)
 
 
-def first_fit(gpu, mem, G, M):
-    return _pack(gpu, mem, G, M, range(len(gpu)), "first")
+def best_fit(demand, capacity):
+    return _pack(demand, capacity, decreasing=False, best=True)
 
 
-def best_fit(gpu, mem, G, M):
-    return _pack(gpu, mem, G, M, range(len(gpu)), "best")
+def first_fit_decreasing(demand, capacity):
+    return _pack(demand, capacity, decreasing=True, best=False)
 
 
-def first_fit_decreasing(gpu, mem, G, M):
-    return _pack(gpu, mem, G, M, _size_key(gpu, mem, G, M), "first")
+def best_fit_decreasing(demand, capacity):
+    return _pack(demand, capacity, decreasing=True, best=True)
 
 
-def best_fit_decreasing(gpu, mem, G, M):
-    return _pack(gpu, mem, G, M, _size_key(gpu, mem, G, M), "best")
+HEURISTICS = {fn.__name__: fn for fn in (first_fit, best_fit, first_fit_decreasing, best_fit_decreasing)}
 
 
-HEURISTICS = {
-    "first_fit": first_fit,
-    "best_fit": best_fit,
-    "first_fit_decreasing": first_fit_decreasing,
-    "best_fit_decreasing": best_fit_decreasing,
-}
+def lower_bound(demand, capacity):
+    """Volume bound, using integer ceiling division in each dimension."""
+    return int(((demand.sum(axis=0) + capacity - 1) // capacity).max())
 
 
-def lower_bound(gpu, mem, G, M):
-    """Volume bound: max over resources of ceil(total demand / capacity)."""
-    return int(max(np.ceil(gpu.sum() / G), np.ceil(mem.sum() / M), 1 if len(gpu) else 0))
-
-
-def check(assign, gpu, mem, G, M):
-    """Verify every job is placed and no node exceeds GPU or RAM capacity. Returns #nodes used."""
-    assert (assign >= 0).all(), "unplaced job"
-    for k in np.unique(assign):
-        on = assign == k
-        assert gpu[on].sum() <= G, f"GPU overflow on node {k}"
-        assert mem[on].sum() <= M, f"RAM overflow on node {k}"
-    return len(np.unique(assign))
+def check(assign, demand, capacity):
+    """Count used nodes only after validating one integral label per input job."""
+    assign = np.asarray(assign)
+    if assign.shape != (len(demand),) or assign.dtype.kind not in "iu" or (assign < 0).any():
+        raise ValueError("missing or invalid node label")
+    nodes, inverse = np.unique(assign, return_inverse=True)
+    usage = np.zeros((len(nodes), len(capacity)), dtype=int)
+    np.add.at(usage, inverse, demand)
+    if np.any(usage > capacity):
+        raise ValueError("placement exceeds node capacity")
+    return len(nodes)

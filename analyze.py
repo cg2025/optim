@@ -1,347 +1,185 @@
-
+"""Validate the expanded sweep and generate tables and figures from its recorded rows."""
+import argparse
+import json
 from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
+import numpy as np
 import pandas as pd
-import json
-from matplotlib.ticker import FixedLocator, NullFormatter
+
+OUT = Path(__file__).resolve().parent / "results" / "stage-1-expanded"
+KEY = ["node_type", "instance"]
+METHODS = {"first_fit": "FF", "best_fit": "BF", "first_fit_decreasing": "FFD",
+           "best_fit_decreasing": "BFD", "ilp": "ILP"}
+COLORS = ["#29649a", "#b44f28", "#2e7d63", "#785396", "#18242a"]
 
 
-OUT = Path(__file__).resolve().parent / "results"
-
-methods = [
-    "first_fit",
-    "best_fit",
-    "first_fit_decreasing",
-    "best_fit_decreasing",
-    "ilp",
-]
-
-labels = {
-    "first_fit": "First-fit",
-    "best_fit": "Best-fit",
-    "first_fit_decreasing": "First-fit decr.",
-    "best_fit_decreasing": "Best-fit decr.",
-    "ilp": "ILP",
-}
-
-colors = {
-    "first_fit": "#257de0",
-    "best_fit": "#f47230",
-    "first_fit_decreasing": "#00b894",
-    "best_fit_decreasing": "#6a4ce2",
-    "ilp": "#191919",
-}
-
-
-# Load the results and compare each method against the ILP solution
-df = pd.read_csv(OUT / "results.csv")
-
-ilp_results = df[df["method"] == "ilp"].set_index(
-    ["node_type", "instance"]
-)
-
-df = df.join(
-    ilp_results[["nodes"]].rename(columns={"nodes": "ilp_nodes"}),
-    on=["node_type", "instance"],
-)
-
-df["excess_nodes"] = df["nodes"] - df["ilp_nodes"]
-df["pct_over_ilp"] = (
-    df["excess_nodes"] / df["ilp_nodes"] * 100
-)
-df["pct_over_lb"] = (
-    (df["nodes"] - df["lower_bound"]) / df["lower_bound"] * 100
-)
-
-df["size"] = df["instance"].str.extract(r"_n(\d+)_")[0].astype(float)
-
-df["group"] = df.apply(
-    lambda row: (
-        "snapshots"
-        if row["kind"] == "snapshot"
-        else f"n={int(row['instance'].split('_')[1][1:])}"
-    ),
-    axis=1,
-)
+def verify(df, trials, cfg):
+    cases = {f"snapshot_t{t}" for t in cfg["times"]} | {
+        f"sample_n{n}_s{s}" for n in cfg["sizes"] for s in cfg["seeds"]}
+    expected = {(node, case) for node in cfg["nodes"] for case in cases}
+    if (set(df[KEY].itertuples(index=False, name=None)) != expected or len(df) != 5*len(expected)
+            or df.duplicated(KEY+["method"]).any() or set(df.method) != METHODS.keys()):
+        raise ValueError("missing, duplicate or unexpected method results")
+    paired_cases = set(cfg["paired_instances"])
+    variants = {("highs","warm"), ("highs","cold"), ("cbc","warm"), ("cbc","cold")}
+    expected_trials = {(node, case, solver, mode) for node, case in expected
+                       for solver, mode in (variants if case in paired_cases else {("highs","warm")})}
+    if (set(trials[KEY+["solver","start"]].itertuples(index=False, name=None)) != expected_trials
+            or len(trials) != len(expected_trials) or not trials.paired.eq(trials.instance.isin(paired_cases)).all()):
+        raise ValueError("incomplete solver comparison")
+    if not (trials.groupby(KEY)[["jobs_sha256", "upper_bound", "lower_bound", "n_vars", "n_cons"]]
+            .nunique().eq(1).all().all()):
+        raise ValueError("paired solver models differ")
+    if ((df.proven_bound > df.nodes).any() or (trials.proven_bound > trials.upper_bound).any()
+            or (trials.proven_bound > trials.solver_nodes).any()
+            or (trials.proven_bound < trials.lower_bound).any()
+            or not df[["gpu_util", "mem_util", "cpu_util"]].stack().between(0,1).all()
+            or not (trials.loc[trials.status == "Optimal", "solver_nodes"]
+                    == trials.loc[trials.status == "Optimal", "proven_bound"]).all()):
+        raise ValueError("invalid bound, objective or utilisation")
+    warm = trials[(trials.solver == "highs") & (trials.start == "warm")].set_index(KEY)
+    main = df[df.method == "ilp"].set_index(KEY).reindex(warm.index)
+    if (not main.jobs_sha256.eq(warm.jobs_sha256).all() or not main.status.eq(warm.status).all()
+            or not main.nodes.eq(warm.solver_nodes.fillna(warm.upper_bound)).all()
+            or not main.source.eq(np.where(warm.solver_nodes.isna(), "greedy_fallback", "solver")).all()):
+        raise ValueError("main results disagree with solver trials")
+    known_ub = pd.concat([df.groupby(KEY).nodes.min(), trials.groupby(KEY).solver_nodes.min()], axis=1).min(axis=1)
+    if (trials.groupby(KEY).proven_bound.max() > known_ub).any():
+        raise ValueError("a solver proof contradicts a verified feasible placement")
 
 
-# Build the summary tables
-lines = ["# Results summary\n"]
-
-for node_type, data in df.groupby("node_type", sort=False):
-    lines.append(f"\n## Node type {node_type}\n")
-
-    # Average number of nodes used by each method
-    table = data.pivot_table(
-        index="group",
-        columns="method",
-        values="nodes",
-        aggfunc="mean",
-    )
-
-    table = table[methods]
-
-    lower_bounds = data.groupby("group")["lower_bound"].mean()
-    table.insert(0, "volume LB", lower_bounds)
-
-    order = ["snapshots"] + sorted(
-        [g for g in table.index if g != "snapshots"],
-        key=lambda x: int(x[2:]),
-    )
-    table = table.loc[order]
-
-    lines.append("Mean nodes used per instance group:\n")
-    lines.append(table.round(2).to_markdown())
-
-    # How far the heuristics are from the ILP
-    overhead = data.pivot_table(
-        index="group",
-        columns="method",
-        values="pct_over_ilp",
-        aggfunc="mean",
-    )
-
-    overhead = overhead[methods[:-1]].loc[order]
-
-    lines.append("\n\nMean % more nodes than the ILP solution:\n")
-    lines.append(overhead.round(2).to_markdown())
-
-    # ILP solve statistics
-    ilp_data = data[data["method"] == "ilp"]
-
-    solve_stats = ilp_data.groupby("group").agg(
-        instances=("instance", "count"),
-        optimal=("status", lambda x: (x == "Optimal").sum()),
-        mean_time_s=("time_s", "mean"),
-        max_time_s=("time_s", "max"),
-        mean_vars=("n_vars", "mean"),
-    )
-
-    solve_stats = solve_stats.loc[order]
-
-    lines.append("\n\nILP solve stats:\n")
-    lines.append(solve_stats.round(2).to_markdown())
-
-    # Average GPU and memory utilization
-    utilization = data.groupby("method")[
-        ["gpu_util", "mem_util"]
-    ].mean()
-
-    utilization = utilization.loc[methods]
-
-    lines.append("\n\nMean per-node utilisation (GPU / RAM):\n")
-    lines.append(utilization.round(3).to_markdown())
-    lines.append("")
+def panels(names, height=2.8):
+    cols = min(2, len(names))
+    rows = (len(names)+cols-1)//cols
+    fig, axes = plt.subplots(rows, cols, figsize=(5*cols, height*rows+.8), squeeze=False)
+    for ax in axes.flat[len(names):]:
+        ax.set_visible(False)
+    return fig, axes.flatten()
 
 
-# Overall comparison across all node types and instances
-heuristics = df[df["method"] != "ilp"]
-
-overall = heuristics.groupby("method").agg(
-    instances=("instance", "count"),
-    matches_ilp=("excess_nodes", lambda x: (x == 0).sum()),
-    total_extra_nodes=("excess_nodes", "sum"),
-    mean_pct_over_ilp=("pct_over_ilp", "mean"),
-    max_pct_over_ilp=("pct_over_ilp", "max"),
-)
-
-overall = overall.loc[methods[:-1]]
-
-lines.append("\n## Overall (all node types and instances)\n")
-lines.append(overall.round(2).to_markdown())
-
-summary = "\n".join(lines) + "\n"
-(OUT / "summary.md").write_text(summary)
-
-print(summary)
+def finish_fig(fig, axes, title, path):
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.suptitle(title, fontsize=14)
+    if handles:
+        fig.legend(handles, labels, loc="lower center", frameon=False, ncol=len(handles))
+    for ax in axes:
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", alpha=.2)
+    fig.tight_layout(rect=[0, .06, 1, .96])
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
 
-# Figure 1: Heuristic overhead compared to ILP as instance size grows
-fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
+def figures(wide, pairs, cfg, out):
+    names = cfg["nodes"]
+    samples = wide[wide.kind == "sample"]
+    if not samples.empty:
+        fig, axes = panels(names)
+        for ax, node in zip(axes, names):
+            sub = samples[samples.node_type == node]
+            for (name, color) in zip(["FF", "BF", "FFD", "BFD"], COLORS):
+                delta = (sub[name] - sub.ILP).groupby(sub.requested).mean()
+                ax.plot(delta.index, delta, color=color, marker=".", label=name)
+            ax.set(xlabel="Requested batch size", ylabel="Mean additional nodes", title=node)
+            if (sub[["FF", "BF", "FFD", "BFD"]].eq(sub.ILP, axis=0)).all().all():
+                ax.set_ylim(-0.1, 1)
+                ax.set_yticks([0, .5, 1])
+            ax.set_xscale("log", base=2)
+            ax.set_xticks(sorted(sub.requested.unique()), sorted(sub.requested.unique()))
+        finish_fig(fig, axes, "Greedy node count above the warm HiGHS placement", out/"fig_scaling.png")
+    snaps = wide[wide.kind == "snapshot"]
+    if not snaps.empty:
+        fig, axes = panels(names)
+        for ax, node in zip(axes, names):
+            sub = snaps[snaps.node_type == node].sort_values("instance", key=lambda s: s.str[10:].astype(int))
+            x = np.arange(1, len(sub)+1)
+            for name, color, style in [("FF", COLORS[0], "o--"), ("ILP", COLORS[4], ".-")]:
+                ax.plot(x, sub[name], style, color=color, label=name)
+            ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+            ax.set(xticks=x, xlabel="Busy snapshot in chronological order", ylabel="Nodes used", title=node)
+        finish_fig(fig, axes, "Placements at the selected trace timestamps", out/"fig_snapshots.png")
 
-sample_data = df[df["kind"] == "sample"]
-
-for ax, (node_type, data) in zip(
-    axes, sample_data.groupby("node_type", sort=False)
-):
-    for method in methods[:-1]:
-        values = data[data["method"] == method].groupby("size")[
-            "pct_over_ilp"
-        ].mean()
-
-        ax.plot(
-            values.index,
-            values.values,
-            marker="o",
-            markersize=6,
-            linewidth=2,
-            color=colors[method],
-            label=labels[method],
-        )
-
-    sizes = sorted(data["size"].unique())
-
-    ax.set_xscale("log", base=2)
-    ax.set_xticks(sizes, [str(int(x)) for x in sizes])
-    ax.set_title(f"{node_type} nodes", loc="left", fontsize=11)
-    ax.set_xlabel("jobs placed simultaneously")
-    ax.grid(axis="y", color="#e5e5e5")
-    ax.spines[["top", "right"]].set_visible(False)
-
-axes[0].set_ylabel("% more nodes than ILP")
-
-handles, legend_labels = axes[1].get_legend_handles_labels()
-fig.legend(
-    handles,
-    legend_labels,
-    frameon=False,
-    ncol=4,
-    loc="lower center",
-)
-
-fig.suptitle(
-    "Heuristic overhead vs. ILP "
-    "(mean over 3 seeds; ILP time-limited at n>=100 on V100M16)",
-    x=0.01,
-    ha="left",
-    fontsize=11,
-)
-
-fig.tight_layout(rect=(0, 0.07, 1, 1))
-fig.savefig(OUT / "fig_overhead_vs_ilp.png", dpi=200)
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4.3))
+    for ax, (solver, grp) in zip(axes, pairs.groupby("solver", sort=True)):
+        for both, sub in grp.groupby("both_optimal"):
+            ax.scatter(sub.cold_s, sub.warm_s, s=35, alpha=.75, marker="o" if both else "x",
+                       color=COLORS[0] if both else COLORS[1])
+        positive = grp[["cold_s","warm_s"]].to_numpy()
+        positive = positive[positive > 0]
+        if positive.size:
+            lo, hi = positive.min()*.8, positive.max()*1.25
+            ax.plot([lo, hi], [lo, hi], color="gray", lw=1)
+            ax.set(xscale="log", yscale="log", xlim=(lo,hi), ylim=(lo,hi))
+        ax.set(title=solver.upper() if solver == "cbc" else "HiGHS", xlabel="Cold start (s)",
+               ylabel="Greedy start (s)")
+    fig.suptitle("Paired ILP wall times · points below the line favor a greedy start")
+    fig.text(.5, .025, "Circle = both proved optimal     × = at least one time limit", ha="center")
+    fig.tight_layout(rect=[0,.07,1,.95])
+    fig.savefig(out/"fig_solver_times.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
 
 
-# Figure 2: Number of nodes used on real cluster snapshots
-snapshots = df[df["kind"] == "snapshot"]
+def paired_timings(trials):
+    paired = trials[trials.paired]
+    pairs = paired.pivot(index=KEY+["solver"], columns="start",
+                         values=["time_s","status","solver_nodes","proven_bound"])
+    pairs.columns = [f"{mode}_{'s' if metric == 'time_s' else metric}" for metric, mode in pairs.columns]
+    pairs = pairs.reset_index()
+    pairs[["cold_s","warm_s"]] = pairs[["cold_s","warm_s"]].astype(float)
+    pairs["both_optimal"] = (pairs.cold_status == "Optimal") & (pairs.warm_status == "Optimal")
+    pairs["cold_minus_warm_s"] = pairs.cold_s - pairs.warm_s
+    return pairs
 
-fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
 
-for ax, (node_type, data) in zip(
-    axes, snapshots.groupby("node_type", sort=False)
-):
-    instances = list(dict.fromkeys(data["instance"]))
-    bar_width = 0.16
+def analyze(out):
+    cfg = json.loads((out / "run_config.json").read_text())
+    placements = pd.read_csv(out / "results.csv")
+    trials = pd.read_csv(out / "solver_trials.csv")
+    verify(placements, trials, cfg)
 
-    for i, method in enumerate(methods):
-        values = (
-            data[data["method"] == method]
-            .set_index("instance")
-            .loc[instances, "nodes"]
-        )
+    nodes = placements.pivot(index=KEY, columns="method", values="nodes").rename(columns=METHODS)
+    ilp = placements[placements.method == "ilp"].set_index(KEY)
+    cases = nodes.join(ilp[["kind", "n_jobs", "dropped"]]).reset_index()
+    cases["requested"] = cases.n_jobs + cases.dropped
 
-        positions = [
-            x + (i - 2) * bar_width
-            for x in range(len(instances))
-        ]
+    pairs = paired_timings(trials)
+    pairs.to_csv(out / "paired_starts.csv", index=False)
+    figures(cases, pairs, cfg, out)
 
-        ax.bar(
-            positions,
-            values,
-            width=bar_width - 0.02,
-            color=colors[method],
-            label=labels[method],
-        )
-
-    # Show the volume lower bound for each snapshot
-    lower_bounds = (
-        data[data["method"] == "ilp"]
-        .set_index("instance")
-        .loc[instances, "lower_bound"]
-    )
-
-    ax.scatter(
-        range(len(instances)),
-        lower_bounds,
-        marker="_",
-        s=600,
-        color="#c00",
-        zorder=3,
-        label="Volume LB",
-    )
-
-    tick_labels = [
-        f"t={instance.split('_t')[1]}"
-        for instance in instances
+    methods = list(METHODS.values())
+    sections = [
+        "# GPU placement results",
+        f"{len(cases)} cases across {len(cfg['nodes'])} hardware configurations. "
+        "The tables show mean machine counts. FF and BF stand for First-Fit and Best-Fit. "
+        "FFD and BFD run the same rules with larger jobs first. ILP uses the warm HiGHS placement, "
+        "or the best greedy placement if the solver returned none.",
     ]
+    for kind, title, group, image in [
+        ("sample", "Sampled batches", ["node_type", "requested"], "fig_scaling.png"),
+        ("snapshot", "Trace snapshots", ["node_type"], "fig_snapshots.png"),
+    ]:
+        subset = cases[cases.kind == kind]
+        if not subset.empty:
+            means = subset.groupby(group)[methods].mean().reset_index()
+            sections.extend([f"## {title}", means.to_markdown(index=False, floatfmt=".2f"),
+                             f"![{title}]({image})"])
 
-    ax.set_xticks(
-        range(len(instances)),
-        tick_labels,
-        rotation=20,
-        fontsize=8,
-    )
-
-    ax.set_title(
-        f"{node_type}: real concurrent-job snapshots",
-        loc="left",
-        fontsize=11,
-    )
-    ax.set_ylabel("nodes used")
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.grid(axis="y", color="#e5e5e5")
-    ax.set_axisbelow(True)
-
-handles, legend_labels = axes[1].get_legend_handles_labels()
-
-fig.legend(
-    handles,
-    legend_labels,
-    frameon=False,
-    ncol=6,
-    loc="lower center",
-    fontsize=9,
-)
-
-fig.tight_layout(rect=(0, 0.07, 1, 1))
-fig.savefig(OUT / "fig_snapshots.png", dpi=200)
+    sections.extend([
+        "## Solver timing",
+        "Each point compares a cold start with a greedy start on the same workload. "
+        "A feasible placement at the time limit can still be above the minimum.",
+        "![Paired solver wall times](fig_solver_times.png)",
+        "[Placements](results.csv) · [Solver trials and bounds](solver_trials.csv) · "
+        "[Paired timings](paired_starts.csv) · [Run settings](run_config.json)",
+    ])
+    (out / "summary.md").write_text("\n\n".join(sections) + "\n")
 
 
-# Figure 3: ILP solve time as the number of jobs increases
-fig, ax = plt.subplots(figsize=(6, 4))
-
-node_types = df["node_type"].unique()
-plot_colors = ["#257de0", "#f47230"]
-
-for node_type, color in zip(node_types, plot_colors):
-    data = df[
-        (df["method"] == "ilp")
-        & (df["node_type"] == node_type)
-    ]
-
-    ax.scatter(
-        data["n_jobs"],
-        data["time_s"],
-        color=color,
-        s=40,
-        label=node_type,
-        alpha=0.85,
-    )
-
-ax.set_xscale("log")
-ax.set_yscale("log")
-ax.set_xlabel("jobs")
-ax.set_ylabel("ILP wall time (s)")
-
-with open(OUT / "run_config.json") as f:
-    time_limit = json.load(f)["time_limit"]
-
-ax.set_title(
-    f"ILP solve time (HiGHS, {time_limit:g} s limit)",
-    loc="left",
-    fontsize=11,
-)
-
-ax.xaxis.set_major_locator(
-    FixedLocator([25, 50, 100, 200, 400])
-)
-ax.xaxis.set_minor_formatter(NullFormatter())
-ax.set_xticklabels(["25", "50", "100", "200", "400"])
-
-ax.legend(frameon=False)
-ax.spines[["top", "right"]].set_visible(False)
-
-fig.tight_layout()
-fig.savefig(OUT / "fig_ilp_time.png", dpi=200)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT, help="directory created by run_experiments.py")
+    analyze(parser.parse_args().output)

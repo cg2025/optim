@@ -1,9 +1,4 @@
-"""Load the Alibaba cluster-trace-gpu-v2023 (OpenB) trace and build placement instances.
-
-Each job j has   g_j = num_gpu      (whole GPUs requested)
-                 m_j = memory_mib   (node RAM requested, MiB)
-Each node type has capacity (G, M) = (gpu, memory_mib) taken from the node list.
-"""
+"""Build homogeneous placement experiments from the OpenB trace."""
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +8,9 @@ import pandas as pd
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 POD_CSV = DATA_DIR / "openb_pod_list_default.csv"
 NODE_CSV = DATA_DIR / "openb_node_list_gpu_node.csv"
+RESOURCES = ["gpu", "mem", "cpu_milli"]  # Whole GPUs, MiB, millicores, in this order.
+# Prefer the historical timestamps when several creation events tie for peak load.
+ORIGINAL_TIMES = {11821598, 12533558, 12622916, 12725237, 12824105}
 
 
 @dataclass(frozen=True)
@@ -20,63 +18,74 @@ class NodeType:
     name: str
     gpus: int
     mem_mib: int
+    cpu_milli: int
+
+    @property
+    def capacity(self):
+        return np.array([self.gpus, self.mem_mib, self.cpu_milli], dtype=int)
 
 
 @dataclass
 class Instance:
     name: str
     node: NodeType
-    jobs: pd.DataFrame  # columns: name, gpu, mem
-    dropped: int = 0    # jobs that cannot fit on an empty node of this type
+    jobs: pd.DataFrame
+    dropped: int
+    dropped_cpu_only: int
 
     @property
-    def n(self):
-        return len(self.jobs)
+    def demand(self):
+        return self.jobs[RESOURCES].to_numpy(dtype=int)
 
 
-def load_pods() -> pd.DataFrame:
-    p = pd.read_csv(POD_CSV)
-    p = p[p.num_gpu > 0].copy()  # GPU jobs only
-    return p
+def load_pods():
+    return pd.read_csv(POD_CSV).query("num_gpu > 0")
 
 
-def load_node_types() -> pd.DataFrame:
-    n = pd.read_csv(NODE_CSV)
-    return (n.groupby(["model", "gpu", "memory_mib"]).size()
-             .rename("count").reset_index().sort_values("count", ascending=False))
+def load_node_types():
+    keys = ["model", "gpu", "memory_mib", "cpu_milli"]
+    return (pd.read_csv(NODE_CSV).groupby(keys).size().rename("count")
+            .reset_index().sort_values(["count", *keys], ascending=[False, True, True, True, True]))
 
 
-def _make(name, pods, node: NodeType) -> Instance:
-    jobs = pd.DataFrame({"name": pods["name"].values,
-                         "gpu": pods["num_gpu"].astype(int).values,
-                         "mem": pods["memory_mib"].astype(int).values})
-    fits = (jobs.gpu <= node.gpus) & (jobs.mem <= node.mem_mib)
-    return Instance(name, node, jobs[fits].reset_index(drop=True), int((~fits).sum()))
+def modal_configurations(names):
+    inventory = load_node_types().drop_duplicates("model").set_index("model")
+    return [NodeType(name, *map(int, inventory.loc[name, ["gpu", "memory_mib", "cpu_milli"]]))
+            for name in names]
 
 
-def snapshot_instances(pods, node: NodeType, k=5, min_gap=60_000):
-    """Real 'must run simultaneously' sets: jobs alive at the k busiest moments
-    (creation_time <= t < deletion_time), with distinct times at least min_gap s apart."""
-    ts = np.unique(pods.creation_time.values)
-    c = pd.Series([((pods.creation_time <= t) & (pods.deletion_time > t)).sum() for t in ts], index=ts)
+def _make(name, pods, node):
+    jobs = pods[["name", "num_gpu", "memory_mib", "cpu_milli"]].rename(
+        columns={"num_gpu": "gpu", "memory_mib": "mem"})
+    fits = jobs[RESOURCES].to_numpy() <= node.capacity
+    keep = fits.all(axis=1)
+    return Instance(name, node, jobs[keep].reset_index(drop=True), int((~keep).sum()),
+                    int((fits[:, :2].all(axis=1) & ~fits[:, 2]).sum()))
+
+
+def snapshot_times(pods, k=12, min_gap=60_000):
+    """Busiest distinct arrival times, with creation <= t < deletion."""
+    alive = pods[pods.deletion_time > pods.creation_time]
+    ts = np.unique(alive.creation_time)
+    counts = (np.searchsorted(np.sort(alive.creation_time), ts, side="right")
+              - np.searchsorted(np.sort(alive.deletion_time), ts, side="right"))
+    ranking = sorted(zip(counts, ts), key=lambda p: (-p[0], p[1] not in ORIGINAL_TIMES, p[1]))
     chosen = []
-    for t, _ in c.sort_values(ascending=False).items():
-        if all(abs(t - u) >= min_gap for u in chosen):
-            chosen.append(t)
+    for _, t in ranking:
         if len(chosen) == k:
             break
-    out = []
-    for t in sorted(chosen):
-        alive = pods[(pods.creation_time <= t) & (pods.deletion_time > t)]
-        out.append(_make(f"snapshot_t{t}", alive, node))
-    return out
+        if all(abs(t - u) >= min_gap for u in chosen):
+            chosen.append(int(t))
+    if len(chosen) != k:
+        raise ValueError(f"Only {len(chosen)} separated timestamps available for k={k}")
+    return sorted(chosen)
 
 
-def sampled_instances(pods, node: NodeType, sizes, seeds):
-    """Larger synthetic 'simultaneous' sets: uniform samples of trace jobs."""
-    out = []
-    for n in sizes:
-        for s in seeds:
-            sub = pods.sample(n=n, random_state=s)
-            out.append(_make(f"sample_n{n}_s{s}", sub, node))
-    return out
+def snapshot_instances(pods, node, times):
+    return [_make(f"snapshot_t{t}", pods[(pods.creation_time <= t) & (pods.deletion_time > t)], node)
+            for t in times]
+
+
+def sampled_instances(pods, node, sizes, seeds):
+    return [_make(f"sample_n{n}_s{s}", pods.sample(n=n, random_state=s), node)
+            for n in sizes for s in seeds]
