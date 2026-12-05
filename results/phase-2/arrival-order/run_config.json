@@ -1,0 +1,19 @@
+{
+  "nodes": [
+    "V100M16",
+    "P100",
+    "G2"
+  ],
+  "sizes": [
+    100,
+    400
+  ],
+  "draws": 20,
+  "snapshots": "all",
+  "perms": 500,
+  "workers": 4,
+  "python_greedy": false,
+  "output": "results/phase-2/arrival-order",
+  "workloads": 480,
+  "order_seed": 2025
+}

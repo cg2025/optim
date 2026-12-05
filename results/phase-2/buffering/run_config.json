@@ -1,0 +1,26 @@
+{
+  "nodes": [
+    "V100M16",
+    "P100",
+    "G2"
+  ],
+  "sizes": [
+    100,
+    400
+  ],
+  "draws": 10,
+  "snapshots": "peaks",
+  "orders": 10,
+  "ks": [
+    1,
+    5,
+    10,
+    25,
+    50
+  ],
+  "time_limit": 10,
+  "workers": 4,
+  "output": "results/phase-2/buffering",
+  "workloads": 132,
+  "order_seed": 2025
+}
