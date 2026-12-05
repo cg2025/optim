@@ -10,3 +10,6 @@ __pycache__/
 /results/stage-1-scale-other-models/
 /results/cross-trace/
 /results/new-traces/
+
+# Run logs
+/results/phase-2/*.log

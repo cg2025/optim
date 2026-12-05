@@ -7,8 +7,7 @@ samples disagree, and how far a single cold call (the Phase 1 style) lands from
 the repeated median. Every ILP placement is checked against the proven minimum
 in results/stage-1-capped.
 
-    python -m studies.timing_check            # refuses to run on a busy machine
-    python -m studies.timing_check --force    # run anyway, flagged in the output
+    python -m studies.timing_check
 """
 import argparse
 import hashlib
@@ -48,15 +47,14 @@ def main():
     p.add_argument("--nodes", nargs="+", default=["V100M16", "P100"])
     p.add_argument("--sizes", type=int, nargs="+", default=[100, 400])
     p.add_argument("--draws", type=int, default=10)
-    p.add_argument("--repeats", type=int, default=5)
+    p.add_argument("--repeats", type=int, default=15)
     p.add_argument("--time-limit", type=float, default=30)
     p.add_argument("--output", type=Path, default=OUT)
-    p.add_argument("--force", action="store_true", help="time even if the machine is busy or on battery")
     a = p.parse_args()
 
     problems = quiet_problems()
-    if problems and not a.force:
-        p.error("machine not quiet: " + "; ".join(problems) + " (or pass --force)")
+    if problems:
+        print("Note, busy machine (use the minimum over repeats):", "; ".join(problems))
     minima = pd.read_csv(MINIMA).set_index(["node_type", "instance"])
     pods = load_pods()
     a.output.mkdir(parents=True, exist_ok=True)
@@ -75,7 +73,7 @@ def main():
         assert known.jobs_sha256 == hashlib.sha256("\n".join(inst.jobs.name).encode()).hexdigest()
         for method, (result, st) in compare(calls, repeats=a.repeats).items():
             row = dict(node_type=node.name, instance=name, kind=name.split("_")[0], n_jobs=len(d),
-                       method=method, median_ms=st["median_s"] * 1e3, q1_ms=st["q1_s"] * 1e3,
+                       method=method, min_ms=st["min_s"] * 1e3, median_ms=st["median_s"] * 1e3, q1_ms=st["q1_s"] * 1e3,
                        q3_ms=st["q3_s"] * 1e3, rel_spread=st["rel_spread"], first_call_ms=st["first_call_s"] * 1e3,
                        repeats=st["repeats"], loops=st["loops"], proven_minimum=int(known.optimized))
             if method == "highs_ilp":
@@ -95,7 +93,7 @@ def main():
                                                            args={k: str(v) for k, v in vars(a).items()}), indent=2) + "\n")
     df["single_shot_error"] = (df.first_call_ms - df.median_ms).abs() / df.median_ms
     summary = df.groupby(["kind", "method"]).agg(
-        cases=("median_ms", "size"), median_ms=("median_ms", "median"), mean_ms=("median_ms", "mean"),
+        cases=("median_ms", "size"), min_ms=("min_ms", "median"), median_ms=("median_ms", "median"), mean_ms=("median_ms", "mean"),
         p90_ms=("median_ms", lambda s: s.quantile(.9)), typical_spread=("rel_spread", "median"),
         worst_spread=("rel_spread", "max"), single_shot_error_p90=("single_shot_error", lambda s: s.quantile(.9)),
         at_minimum=("at_minimum", "mean"))

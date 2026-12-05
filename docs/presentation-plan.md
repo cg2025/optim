@@ -4,7 +4,7 @@
 
 **Scope decisions:**
 - No cross-trace results.
-- Sampled batches are capped at 400 jobs.
+- Sampled batches are capped at 400 jobs. Phase 1 uses 25–400 jobs; Phase 2 uses 100, 200 and 400.
 - Each simulated cluster uses one machine type.
 - All jobs in a workload must be placed together, and no job leaves.
 
@@ -15,12 +15,27 @@
 | 1 | **Each job gets whole GPUs.** A request for part of a GPU (44% of GPU jobs, 0.56 of a GPU on average) counts as one full GPU. | Matches an "exclusive GPU" policy, which is the default in Kubernetes and Slurm. It's conservative: a placement is never over capacity, though it may use more machines than strictly needed. On V100M16 and P100 machines CPU is the scarce resource, so rounding barely changes those results. | Each machine stays a single container. With GPU sharing, every GPU becomes a smaller container inside the machine (a 0.6 job and a 0.5 job can't share one GPU), which is a two-level packing problem. |
 | 2 | **All machines in a run are identical.** We use one GPU model's most common configuration, e.g. 4 GPUs, 32 cores and 128 GiB for V100M16. | Separates the effect of machine shape from everything else, and is the standard bin-packing setup. The real cluster mixes 15 configurations, so our machine counts describe a hypothetical cluster of one type. | One objective: minimize machines. Mixed machines would need a cost for each type and a different model. |
 | 3 | **Each job runs on exactly one machine.** | True for these jobs: 99% need one GPU, and multi-GPU jobs ask for all their GPUs on one machine. | Simple assignment variables. Jobs never need to be split. |
-| 4 | **All jobs in a workload are placed together and never leave.** In Phase 1 every job is known up front. In Phase 2 jobs arrive one at a time but still never leave. | Holds exactly for snapshots: every job in a snapshot is still running at that moment, so none has left. Batches are synthetic (see row 9). | One static optimization problem with a minimum we can prove, which gives Phase 2 a fixed benchmark. |
+| 4 | **All jobs in a workload are placed together and never leave.** In Phase 1 every job is known up front (equivalently, the whole cluster is repacked at that moment). In Phase 2 jobs arrive one at a time but still never leave, and machines are opened whenever a job doesn't fit, never capped. | Holds exactly for snapshots: every job in a snapshot is still running at that moment, so none has left. Phase 2's real-order replay uses only those jobs, not the jobs that came and went before. Batches are synthetic (see row 9). | One static optimization problem with a minimum we can prove, which gives Phase 2 a fixed benchmark. |
 | 5 | **We use requested resources, not actual usage.** | Schedulers reserve what a job asks for. | No usage modeling needed. |
 | 6 | **Job outcome is ignored.** Failed and pending jobs keep their requests. | Placement happens before anyone knows whether a job will fail. | No data-cleaning rules needed. |
 | 7 | **Jobs too big for an empty machine of the chosen type are dropped.** This removes 0–6% of jobs depending on type. | Those jobs can't run on that machine type at all. | Every workload is guaranteed to have a valid placement. |
 | 8 | **Priorities and job classes are ignored.** | This job list has no GPU-type requirements, and priorities would be a different objective. | One objective. |
-| 9 | **Sampled batches are synthetic bursts of 25–400 jobs**, drawn at random from the trace's 7,064 GPU jobs. | They keep the trace's real mix of job shapes and let us vary problem size. They are not moments in the cluster's history: a random batch's jobs arrived over about a month, and at most 6 of 400 were ever running at the same time. We describe them as "a hypothetical burst of requests". | Problem sizes beyond the real snapshots (40–53 jobs), plus 100 independent draws per size. At 400 jobs, two draws share only about 6% of their jobs. |
+| 9 | **Sampled batches are synthetic bursts of 25–400 jobs**, drawn at random from the trace's 7,064 GPU jobs. | They keep the trace's real mix of job shapes and let us vary problem size. They are not moments in the cluster's history: 95% of the trace's jobs arrive in its last 32 days, so the middle 90% of a batch's jobs arrived over about 30 days, while the median job runs 9 minutes. At most 11 of 400 (median 6) were ever running at the same time. We describe them as "a hypothetical burst of requests". | Problem sizes beyond the real snapshots (40–53 jobs), plus 100 independent draws per size. At 400 jobs, two draws share only about 6% of their jobs. |
+
+### Workloads
+
+Medians over workloads; sizes are after dropping jobs too big for the machine type (P100 drops the most). From [results/phase-2/summary/workloads.csv](../results/phase-2/summary/workloads.csv).
+
+| Workload | Count per machine type | Jobs (V100M16 / P100 / G2) | Middle 90% of arrivals span | Median job runs | Jobs ever running together |
+|---|---|---|---|---|---|
+| Peak snapshots | 24 | 43 / 43 / 44.5 (range 38–53) | 114 days | 22 days (21% under 2 h) | all of them |
+| Other snapshots | 96 | 36.5 / 36 / 37 (range 28–50) | 117 days | 30 days (10% under 2 h) | all of them |
+| Batches of 100 | 100 | 99 / 94 / 100 | 30 days | 9 min (91% under 2 h) | median 3, max 6 |
+| Batches of 200 | 100 | 198.5 / 188 / 200 | 31 days | 9 min | median 4, max 7 |
+| Batches of 400 | 100 | 397 / 376 / 400 | 31 days | 9 min | median 6, max 11 |
+
+- **Snapshots** are the jobs running at one moment, so they mostly catch long-running jobs. A peak snapshot is about 12 jobs older than 30 days plus about 20 that arrived within the past week (38% in the last 24 hours). The long span of arrival times comes from those old jobs, which are still running.
+- **Batches** treat a month of mostly short jobs as one burst: a stress test, not a real moment.
 
 ## 2. Research questions
 
@@ -104,28 +119,79 @@
 
 ### RQ3: What does not knowing future jobs cost, and how much does waiting help? (Phase 2)
 
-**E1: Arrival order.** Jobs arrive one at a time and must be placed right away. Each arriving job goes to a machine using First-Fit or Best-Fit (the rules that don't need to see future jobs).
-- **Real order:** the trace's order. Real arrivals come in groups: the next job has the same shape as the previous one 29% of the time, against 9.5% if the order were random.
-- **Random orders:** 300–500 random orders of the same jobs.
-- **Sorted order:** largest first (the best-known offline order, i.e. First-Fit Decreasing).
-- **Measure:** machines used compared with the proven offline minimum: the mean, the spread, and how often the minimum is reached.
-- **Workloads:** the 24 peak snapshots in real order and in random orders. Batches of 100 and 400 jobs in random orders only, since synthetic batches have no real order.
-- **Machine types:** V100M16 and P100, with G2 as a control.
-- **Preview** (greedy only, 24 peak snapshots, 300 random orders):
-  - G2: order doesn't matter.
-  - V100M16: per snapshot, the real order uses about 0.2 more machines than an average random order. Random orders beat it 29% of the time and lose to it 11% of the time.
-  - P100: the real order is about average.
+**Setup common to E1 and E2**
+- **Machine types:** V100M16 and P100 (where optimization mattered in Phase 1), with G2 as a control.
+- **Workloads:** all 120 snapshots, plus 100 batches each of 100, 200 and 400 jobs, per machine type.
+- **Orders:** snapshots in the real (trace) order and in random orders; batches in random orders only, since they have no real order. Both experiments draw random orders from the same per-workload sequence, so E2's orders are the first ones E1 uses.
+- **Measure:** extra machines over the proven offline minimum from Phase 1.
+- **Machines are never capped:** a new machine opens whenever a job doesn't fit. Jobs never move or leave.
+- **Check:** E2 with k = 1 is E1's First-Fit, and the two codebases agree on all 6,660 such runs.
+
+**E1: Arrival order.** Jobs arrive one at a time and are placed immediately with First-Fit or Best-Fit. 500 random orders per workload, plus largest first (First-Fit Decreasing, the best-known offline order) and, for snapshots, the trace order. From [results/phase-2/summary/e1_arrival_order.csv](../results/phase-2/summary/e1_arrival_order.csv).
+
+| First-Fit, random orders | V100M16 | P100 | G2 |
+|---|---|---|---|
+| Batches of 100: extra machines (minimum) | 1.69 (29.2) | 1.92 (53.3) | 0.01 (13.6) |
+| Batches of 400: extra machines (minimum) | 6.32 (114.5) | 4.55 (208.9) | 0.05 (52.7) |
+| Batches of 400: worst of 500 orders (mean over batches) | 9.2 | 13.0 | 0.5 |
+| Batches of 400: largest-first order | 13.66 | 0 | 2.54 |
+| Peak snapshots: extra machines (minimum) | 0.59 (14.3) | 0.28 (31.6) | 0.01 (7.0) |
+
+- **V100M16:** online placement costs about 5.5–6% extra machines at every batch size. No order rescues it: largest first is twice as bad, and Best-Fit is no better than First-Fit.
+- **P100:** order matters a lot. Largest first reaches the minimum every time, and Best-Fit beats First-Fit (3.52 vs 4.55 extra at 400 jobs).
+- **G2:** order barely matters (control).
+- **Real order vs random orders** (snapshots, sign test, [e1_trace_order.csv](../results/phase-2/summary/e1_trace_order.csv)):
+  - P100: the real order is better than an average random order in 90 of 96 other snapshots and 18 of 24 peaks (p < 0.05).
+  - V100M16: no consistent effect (10 better, 13 worse on peaks; p = 0.68).
+  - G2: no meaningful difference.
+  - Real arrivals come in runs of similar jobs: the next job has the same shape as the previous one 29% of the time, against 9.5% if the order were random.
 
 **E2: Wait, then place.** Collect k arriving jobs, then place them together on top of the machines already in use.
-- **Buffer sizes:** k = 1 (fully online), 5, 10, 25, and all jobs (the Phase 1 optimum).
-- **Measure:** machines used against how long jobs wait. Waiting is counted in arrivals and converted to time using the trace's arrival rate: 10 arrivals take about 0.8 h at the median.
-- **Why this is a real trade-off:**
-  - Placing about 50 jobs takes about 10 ms, so computing time doesn't matter.
-  - The real cost is waiting: 75% of jobs run for less than 33 minutes.
+- **Buffer sizes:** k = 1 (E1's First-Fit), 5, 10, 25, 50. Waiting for every job is the offline problem, so that end point comes from Phase 1 (its FFD result and the proven minimum), not a new run.
+- **Placing a group:**
+  - ffd: sort the group largest first and use First-Fit.
+  - ilp: a small ILP solved with HiGHS (10 s limit per group) that opens as few new machines as possible, using the leftover space on open machines. It starts from the ffd placement and is only called when ffd might not be optimal for the group.
+- **Orders:** 10 random orders plus the trace order per snapshot; 3 random orders per batch. Variation between batches is larger than between orders, so more batches beat more orders.
+
+From [results/phase-2/summary/e2_buffering.csv](../results/phase-2/summary/e2_buffering.csv). "Gap closed" is the share of First-Fit's extra machines that waiting removes.
+
+| Extra machines (gap closed) | Wait for | 100 jobs | 200 jobs | 400 jobs |
+|---|---|---|---|---|
+| V100M16, First-Fit | 1 | 1.66 | 3.30 | 6.29 |
+| V100M16, ilp | 25 | 1.01 (39%) | 2.32 (30%) | 4.90 (22%) |
+| V100M16, ilp | 50 | 0.41 (75%) | 1.18 (64%) | 2.72 (57%) |
+| V100M16, ffd | 50 | 3.05 (−84%) | 6.23 (−89%) | 12.44 (−98%) |
+| P100, First-Fit | 1 | 1.75 | 3.05 | 4.55 |
+| P100, ffd = ilp | 50 | 0.24 (86%) | 0.96 (69%) | 1.81 (60%) |
+| G2, First-Fit | 1 | 0.01 | 0.05 | 0.04 |
+| G2, ilp | 50 | 0.11 | 0.46 | 0.81 |
+
+Standard errors are 0.04–0.23 machines. E2's First-Fit rows average 3 orders per batch, so they differ slightly from E1's 500-order averages.
+
+- **Snapshots:** most have 50 or fewer jobs, so k = 50 is the offline problem and reaches the minimum. V100M16 peaks with ilp at k = 25: 0.34 extra (67% at the minimum) vs 0.58 for First-Fit (43%). P100 peaks: 0.29 → 0.01 at k = 25 with either method.
+- **Waiting helps less as batches grow,** because a fixed k is a smaller share of the batch.
+- **V100M16 needs the ILP.** Sorting each group largest first is worse than not waiting at all.
+- **P100 doesn't need the ILP.** Sorting each group is enough.
+- **G2: waiting slightly hurts** (under 1 machine out of 53). Largest-first placement is G2's weak spot, and the ILP keeps it unless it saves a machine in that group.
+- **The ILP is myopic.** Each group is placed optimally given what's already there, but the objective counts only new machines and ignores whether the leftover space suits later jobs. At small k this can be slightly worse than First-Fit (V100M16, 400 jobs, k = 10: 6.73 vs 6.29).
+- **Time limit:** 932 of 143,573 batch group solves (840 of them V100M16 at k = 50) and 9 of 25,765 snapshot solves hit the 10 s limit, so those results are slightly pessimistic.
+
+**Waiting time vs computing time.** Mean wait per job, converted with the trace's arrival rate ([waiting.csv](../results/phase-2/buffering/waiting.csv)), against computing time per decision: minimum of 15 repeated samples on the M5 ([latency.csv](../results/phase-2/summary/latency.csv)); calls over 5 s were timed once.
+
+| Wait for | Mean wait per job | Computing per decision (V100M16, 400 jobs) |
+|---|---|---|
+| 1 | 0 | First-Fit 0.002 ms, Best-Fit 0.004 ms per arrival |
+| 5 | 0.15 h | ffd 0.02 ms, ilp 0.9 ms per group |
+| 10 | 0.37 h | ffd 0.03 ms, ilp 4 ms |
+| 25 | 1.09 h | ffd 0.07 ms, ilp 0.17 s |
+| 50 | 2.34 h | ffd 0.14 ms, ilp about 3 s |
+
+- Computing time is negligible next to waiting, even for the ILP: seconds against hours.
+- Waiting is the real cost: the median job runs 9 minutes and 75% run under 33 minutes.
 
 **Slide content (planned)**
-1. **E1 figure:** the spread of machines used over random orders, with markers for the real order and the sorted order (V100M16 and P100).
-2. **E2 figure:** machines used against waiting time as k grows.
+1. **E1 figure:** the spread of machines used over random orders, with markers for the real order and largest first (V100M16 and P100).
+2. **E2 figure:** extra machines against mean waiting time as k grows, for ffd and ilp, by batch size.
 
 ## 3. Phase 1 results we will not present
 
@@ -146,8 +212,13 @@
    - Output: [results/stage-1-capped/](../results/stage-1-capped/).
    - The snapshot results match the published ones exactly: V100M16 beat First-Fit at 17 of 24 peaks and 57 of 96 other timestamps; P100 at 6 and 3.
    - Command: `python -m studies.scaling --sizes 25 50 75 100 200 400 --nodes G2 V100M16 T4 P100 G3 V100M32 A10 --output results/stage-1-capped`
-2. **Timing.**
-   - Phase 2 measures latency with [placement/timing.py](../placement/timing.py): warm-up, repeated interleaved samples, garbage collection off, a busy-machine check, and machine state recorded.
+2. **Phase 2 experiments: done.** Each command's defaults reproduce the published results.
+   - E1: `python -m studies.arrival_order` → [results/phase-2/arrival-order/](../results/phase-2/arrival-order/) (about 20 s).
+   - E2: `python -m studies.buffering` → [results/phase-2/buffering/](../results/phase-2/buffering/) (about 1.5 h on the M5 with 4 workers).
+   - Latency: `python -m studies.phase2_timing` → [results/phase-2/timing/](../results/phase-2/timing/).
+   - Summary tables and consistency checks: `python -m studies.phase2_summary` → [results/phase-2/summary/](../results/phase-2/summary/).
+3. **Timing.**
+   - Phase 2 measures latency with [placement/timing.py](../placement/timing.py): warm-up, repeated interleaved samples, garbage collection off, and machine state recorded. The laptop was busy during the run (1-minute load about 7), so we report the minimum over 15 repeats, which reproduced within 1–5% across runs.
    - [studies/timing_check.py](../studies/timing_check.py) checks that the measurements are repeatable.
    - We compare timings only among runs on the same machine.
    - Phase 1 times are reported as rough orders of magnitude only (see RQ2).

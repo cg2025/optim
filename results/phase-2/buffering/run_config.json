@@ -6,11 +6,13 @@
   ],
   "sizes": [
     100,
+    200,
     400
   ],
-  "draws": 10,
-  "snapshots": "peaks",
-  "orders": 10,
+  "draws": 100,
+  "snapshots": "all",
+  "snapshot_orders": 10,
+  "batch_orders": 3,
   "ks": [
     1,
     5,
@@ -21,6 +23,6 @@
   "time_limit": 10,
   "workers": 4,
   "output": "results/phase-2/buffering",
-  "workloads": 132,
+  "workloads": 1260,
   "order_seed": 2025
 }
