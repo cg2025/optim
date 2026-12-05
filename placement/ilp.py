@@ -95,8 +95,10 @@ def solve_ilp(demand, capacity, K, lb, time_limit=8, threads=1, backend="highs",
     begin = time.perf_counter()
     if len(demand) == 0:
         return dict(assign=np.empty(0, dtype=int), nodes=0, status="Optimal", bound=0,
-                    solve_s=0., time_s=0., n_vars=0, n_cons=0)
+                    solve_s=0., time_s=0., build_s=0., engine_s=0., n_vars=0, n_cons=0)
     prob, x, y, groups = _model(demand, capacity, K, lb, warm_assign)
+    build_s = time.perf_counter() - begin
+    engine_s = None  # the solver's own clock, without PuLP or process overhead
     opts = dict(timeLimit=time_limit, threads=threads, gapRel=0)
     bound = lb
     if backend == "highs":
@@ -105,6 +107,7 @@ def solve_ilp(demand, capacity, K, lb, time_limit=8, threads=1, backend="highs",
         prob.solve(solver)
         solve_s = time.perf_counter() - solve_begin
         h = prob.solverModel
+        engine_s = h.getRunTime()
         status = h.modelStatusToString(h.getModelStatus())
         info = h.getInfo()
         feasible = info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
@@ -125,6 +128,8 @@ def solve_ilp(demand, capacity, K, lb, time_limit=8, threads=1, backend="highs",
                 prob.solve(solver)
             solve_s = time.perf_counter() - solve_begin
             report = log.read_text()
+        clock = re.search(r"\(Wallclock seconds\):\s+([\d.]+)", report)
+        engine_s = float(clock[1]) if clock else None
         # PuLP can map CBC's stopped-with-incumbent status to LpStatusOptimal.
         # Check the termination message and incumbent independently.
         status = ("TimeLimit" if "Stopped on time limit" in report
@@ -149,4 +154,5 @@ def solve_ilp(demand, capacity, K, lb, time_limit=8, threads=1, backend="highs",
     if bound > (K if nodes is None else nodes):
         raise RuntimeError("solver lower bound exceeds verified upper bound")
     return dict(assign=assign, nodes=nodes, status=status, bound=bound, solve_s=solve_s,
-                time_s=time.perf_counter() - begin, n_vars=len(x) + len(y), n_cons=len(prob.constraints))
+                time_s=time.perf_counter() - begin, build_s=build_s, engine_s=engine_s,
+                n_vars=len(x) + len(y), n_cons=len(prob.constraints))
