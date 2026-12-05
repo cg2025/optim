@@ -1,28 +1,60 @@
-"""Phase 2 latency: how long each online decision takes.
+"""Measure placement time per arrival and per buffered group."""
 
-Times, with placement.timing (warm-up, repeated interleaved samples), the
-Python online rules and the wait-then-place variants on a fixed set of
-workloads. Reports the time for the whole arrival sequence and per decision:
-per arrival for k = 1, per group otherwise.
-
-The headline number is the minimum over repeats. On this M5 under heavy
-background load (1-minute load about 7), the minimum of 15 repeats reproduced
-within 1-5% across independent runs, while the median varied by up to 18%:
-a busy macOS moves the process between fast and slow cores, which changes
-CPU time as much as wall time. Medians and CPU times are kept as well.
-
-    python -m studies.phase2_timing
-"""
 import argparse
-import json
+from functools import partial
+from math import ceil
 from pathlib import Path
 
 import pandas as pd
 
 from placement.online import place_buffered, place_online
 from placement.timing import compare, machine, quiet_problems
-from studies.phase2_common import (OUT, build, config_value, load_minima, load_pods, named_orders, node_configs,
-                                   random_orders, verify, workload_specs)
+from studies.phase2_common import (
+    OUT,
+    Workloads,
+    arrival_orders,
+    workload_specs,
+    write_machine_info,
+)
+
+
+def time_workload(inst, kind, group, args):
+    demand, capacity = inst.demand, inst.node.capacity
+    # Replay snapshots in trace order and batches in their first shuffled order.
+    _, _, order = next(arrival_orders(inst, kind, 1))
+    calls = {
+        ("online_ff", 1): partial(place_online, demand, capacity, order),
+        ("online_bf", 1): partial(place_online, demand, capacity, order, best=True),
+    }
+    for k in args.ks:
+        for method in ("ffd", "ilp"):
+            calls[f"wait_{method}", k] = partial(
+                place_buffered, demand, capacity, order, k, method, args.time_limit
+            )
+
+    for (method, k), (_, stats) in compare(calls, repeats=args.repeats).items():
+        decisions = ceil(len(demand) / k)
+        fastest = stats["min_s"] * 1000
+        median = stats["median_s"] * 1000
+        yield {
+            "node_type": inst.node.name,
+            "instance": inst.name,
+            "kind": kind,
+            "group": group,
+            "n_jobs": len(demand),
+            "method": method,
+            "k": k,
+            "decisions": decisions,
+            "total_min_ms": fastest,
+            "total_median_ms": median,
+            "per_decision_min_ms": fastest / decisions,
+            "per_decision_median_ms": median / decisions,
+            "cpu_min_ms": stats["cpu_min_s"] * 1000,
+            "wall_over_cpu": stats["wall_over_cpu"],
+            "rel_spread": stats["rel_spread"],
+            "repeats": stats["repeats"],
+            "loops": stats["loops"],
+        }
 
 
 def main():
@@ -37,41 +69,27 @@ def main():
     a = p.parse_args()
     problems = quiet_problems()
     if problems:
-        print("Note, busy machine (minimum over repeats is still reliable):", "; ".join(problems))
+        print("Timing conditions:", "; ".join(problems))
     a.output.mkdir(parents=True, exist_ok=True)
-    minima, pods, cfg = load_minima(), load_pods(), node_configs(a.nodes)
+    inputs = Workloads(a.nodes)
+    specs = workload_specs(inputs.minima, a.nodes, a.sizes, a.draws)
     before = machine()
     rows = []
-    for node, instance, kind, group in workload_specs(minima, a.nodes, a.sizes, a.draws, "peaks"):
-        inst = build(pods, cfg[node], instance)
-        verify(inst, minima.loc[(node, instance)])
-        d, cap = inst.demand, inst.node.capacity
-        order = named_orders(inst, kind).get("trace", random_orders(instance, len(d), 1)[0])
-        calls = {("online_ff", 1): lambda: place_online(d, cap, order),
-                 ("online_bf", 1): lambda: place_online(d, cap, order, best=True)}
-        for k in a.ks:
-            for m in ("ffd", "ilp"):
-                calls[(f"wait_{m}", k)] = (lambda k=k, m=m: place_buffered(d, cap, order, k, m, a.time_limit))
-        timed = compare({f"{n}|{k}": f for (n, k), f in calls.items()}, repeats=a.repeats)
-        for key, (_, st) in timed.items():
-            name, k = key.split("|")
-            decisions = len(d) if int(k) == 1 else -(-len(d) // int(k))
-            rows.append(dict(node_type=node, instance=instance, kind=kind, group=group, n_jobs=len(d),
-                             method=name, k=int(k), decisions=decisions,
-                             total_min_ms=st["min_s"] * 1e3, total_median_ms=st["median_s"] * 1e3,
-                             per_decision_min_ms=st["min_s"] * 1e3 / decisions,
-                             per_decision_median_ms=st["median_s"] * 1e3 / decisions,
-                             cpu_min_ms=st["cpu_min_s"] * 1e3, wall_over_cpu=st["wall_over_cpu"],
-                             rel_spread=st["rel_spread"], repeats=st["repeats"], loops=st["loops"]))
+    for node, instance, kind, group in specs:
+        inst, _ = inputs.get(node, instance)
+        rows.extend(time_workload(inst, kind, group, a))
         print(f"{node:8} {instance:22} timed", flush=True)
     df = pd.DataFrame(rows)
     df.to_csv(a.output / "timings.csv", index=False)
-    (a.output / "machine.json").write_text(json.dumps(dict(before=before, after=machine(), quiet_problems=problems,
-                                                           args={k: config_value(v) for k, v in vars(a).items()}), indent=2) + "\n")
-    pd.set_option("display.width", 200)
-    print(df.groupby(["node_type", "kind", "method", "k"])[["per_decision_min_ms", "per_decision_median_ms",
-                                                         "total_min_ms", "wall_over_cpu"]]
-          .median().round(4).to_string())
+    write_machine_info(a, before, machine(), problems)
+    print(
+        df.groupby(["node_type", "kind", "method", "k"])[
+            ["per_decision_min_ms", "per_decision_median_ms", "total_min_ms", "wall_over_cpu"]
+        ]
+        .median()
+        .round(4)
+        .to_string()
+    )
 
 
 if __name__ == "__main__":

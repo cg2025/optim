@@ -1,11 +1,5 @@
-"""Online placement: jobs arrive one at a time and never move once placed.
+"""Place arrivals immediately or in groups, keeping earlier assignments fixed."""
 
-``place_online`` runs First-Fit or Best-Fit in a given arrival order.
-``place_buffered`` waits for ``k`` arrivals, then places that group together on
-top of the machines already in use, either largest-first with First-Fit
-("ffd") or with a small ILP that opens as few new machines as possible ("ilp").
-Jobs never leave.
-"""
 import time
 
 import highspy as hs
@@ -33,11 +27,11 @@ class Cluster:
         return k
 
     def first_fit(self, job):
-        fits = np.flatnonzero((self.free[:self.used] >= job).all(axis=1))
+        fits = np.flatnonzero((self.free[: self.used] >= job).all(axis=1))
         return self.put(job, fits[0] if fits.size else self.open())
 
     def best_fit(self, job):
-        fits = np.flatnonzero((self.free[:self.used] >= job).all(axis=1))
+        fits = np.flatnonzero((self.free[: self.used] >= job).all(axis=1))
         if not fits.size:
             return self.put(job, self.open())
         scores = ((self.free[fits] - job) / self.cap).sum(axis=1)
@@ -45,7 +39,7 @@ class Cluster:
 
     def copy(self):
         c = Cluster(self.cap, len(self.free))
-        c.free[:self.used] = self.free[:self.used]
+        c.free[: self.used] = self.free[: self.used]
         c.used = self.used
         return c
 
@@ -70,38 +64,37 @@ def _ffd_into(cl, demand, jobs):
 
 def _new_machine_bound(cl, d):
     """Volume bound on new machines a group needs beyond the spare capacity."""
-    spare = cl.free[:cl.used].sum(axis=0) if cl.used else 0
+    spare = cl.free[: cl.used].sum(axis=0) if cl.used else 0
     extra = np.maximum(d.sum(axis=0) - spare, 0)
     return int(((extra + cl.cap - 1) // cl.cap).max())
 
 
-def residual_ilp(cl, d, max_new, start, time_limit=10.0):
-    """Place group ``d`` on machines in ``cl`` plus at most ``max_new`` new ones.
+def _columns(cluster, types, counts, max_new):
+    """Bound job counts on existing (x) and new (z) machines. Only openings (y) cost one."""
+    bounds = {}
+    free = np.vstack((cluster.free[: cluster.used], cluster.cap))
+    for i, demand in enumerate(types):
+        positive = demand > 0
+        count = int(counts[i])
+        limits = np.full(cluster.used + 1, count)
+        if positive.any():
+            fits = (free[:, positive] // demand[positive]).min(axis=1)
+            limits = np.minimum(limits, fits)
+        for j, bound in enumerate(limits[:-1]):
+            if bound:
+                bounds["x", i, j] = int(bound)
+        new_bound = int(limits[-1])
+        for j in range(max_new):
+            bounds["z", i, j] = new_bound
+    for j in range(max_new):
+        bounds["y", j] = 1
+    return bounds
 
-    Minimizes new machines. ``start`` maps each job index of ``d`` to a target:
-    an existing machine index or ``cl.used + t`` for the t-th new machine.
-    Returns (targets, new_machines, status, engine_s), or None without an
-    incumbent. Existing machines' contents are fixed: only spare capacity is used.
-    """
+
+def _constraints(cl, types, counts, max_new, index):
+    """Assign every request and enforce each machine's remaining capacity."""
+    T, M, R = len(types), cl.used, len(cl.cap)
     cap = cl.cap
-    types, inv, counts = np.unique(d, axis=0, return_inverse=True, return_counts=True)
-    T, M, R = len(types), cl.used, len(cap)
-    cols_ub, col_key = [], []           # col_key: ("x", i, j) | ("z", i, t) | ("y", t)
-    for i, t in enumerate(types):
-        pos = t > 0
-        for j in range(M):
-            ub = min(int(counts[i]), int((cl.free[j][pos] // t[pos]).min()) if pos.any() else int(counts[i]))
-            if ub > 0:
-                col_key.append(("x", i, j)); cols_ub.append(ub)
-        cap_ub = min(int(counts[i]), int((cap[pos] // t[pos]).min()) if pos.any() else int(counts[i]))
-        for s in range(max_new):
-            col_key.append(("z", i, s)); cols_ub.append(cap_ub)
-    for s in range(max_new):
-        col_key.append(("y", s)); cols_ub.append(1)
-    index = {k: c for c, k in enumerate(col_key)}
-    n = len(col_key)
-    cost = np.array([1.0 if k[0] == "y" else 0.0 for k in col_key])
-
     rows = []  # (lower, upper, {col: coef})
     for i in range(T):
         coefs = {c: 1.0 for k, c in index.items() if k[0] in "xz" and k[1] == i}
@@ -119,20 +112,51 @@ def residual_ilp(cl, d, max_new, start, time_limit=10.0):
         if s + 1 < max_new:
             rows.append((0.0, hs.kHighsInf, {index[("y", s)]: 1.0, index[("y", s + 1)]: -1.0}))
 
+    return rows
+
+
+def _model(bounds, rows, time_limit):
+    n = len(bounds)
+    cost = np.array([float(key[0] == "y") for key in bounds])
+    cols_ub = list(bounds.values())
     h = hs.Highs()
-    for key, val in [("output_flag", False), ("threads", 1), ("mip_rel_gap", 0.0),
-                     ("mip_abs_gap", 0.0), ("time_limit", float(time_limit))]:
+    for key, val in [
+        ("output_flag", False),
+        ("threads", 1),
+        ("mip_rel_gap", 0.0),
+        ("mip_abs_gap", 0.0),
+        ("time_limit", float(time_limit)),
+    ]:
         h.setOptionValue(key, val)
     h.addCols(n, cost, np.zeros(n), np.asarray(cols_ub, dtype=float), 0, [], [], [])
     starts, idx, vals = [], [], []
     for _, _, coefs in rows:
-        starts.append(len(idx)); idx.extend(coefs); vals.extend(coefs.values())
-    h.addRows(len(rows), np.array([r[0] for r in rows]), np.array([r[1] for r in rows]),
-              len(idx), np.asarray(starts, dtype=np.int32), np.asarray(idx, dtype=np.int32),
-              np.asarray(vals, dtype=float))
+        starts.append(len(idx))
+        idx.extend(coefs)
+        vals.extend(coefs.values())
+    h.addRows(
+        len(rows),
+        np.array([r[0] for r in rows]),
+        np.array([r[1] for r in rows]),
+        len(idx),
+        np.asarray(starts, dtype=np.int32),
+        np.asarray(idx, dtype=np.int32),
+        np.asarray(vals, dtype=float),
+    )
     h.changeColsIntegrality(n, np.arange(n, dtype=np.int32), np.ones(n, dtype=np.uint8))
 
-    # Warm start from the given placement.
+    return h
+
+
+def residual_ilp(cl, d, max_new, start, time_limit=10.0):
+    """Minimize new machines for one group, starting from its greedy placement."""
+    types, inv, counts = np.unique(d, axis=0, return_inverse=True, return_counts=True)
+    bounds = _columns(cl, types, counts, max_new)
+    index = {key: col for col, key in enumerate(bounds)}
+    rows = _constraints(cl, types, counts, max_new, index)
+    h = _model(bounds, rows, time_limit)
+
+    n, M = len(index), cl.used
     x0 = np.zeros(n)
     for job, target in start.items():
         i = inv[job]
@@ -149,7 +173,12 @@ def residual_ilp(cl, d, max_new, start, time_limit=10.0):
         return None
     sol = np.rint(np.asarray(h.getSolution().col_value)).astype(int)
     status = "Optimal" if h.getModelStatus() == hs.HighsModelStatus.kOptimal else "TimeLimit"
-    # Decode counts to individual jobs; label the used new machines 0..u-1 in order.
+    targets, opened = _decode(index, sol, inv, cl.used, len(types))
+    return targets, opened, status, engine_s
+
+
+def _decode(index, sol, inv, M, T):
+    """Expand counts to jobs and give newly opened machines consecutive labels."""
     pools = [list(np.flatnonzero(inv == i)) for i in range(T)]
     used_new = sorted({k[2] for k, c in index.items() if k[0] == "z" and sol[c] > 0})
     relabel = {s: M + r for r, s in enumerate(used_new)}
@@ -161,51 +190,56 @@ def residual_ilp(cl, d, max_new, start, time_limit=10.0):
                 targets[pools[k[1]].pop()] = dest
     if any(pools):
         raise RuntimeError("ILP did not place every job")
-    return targets, len(used_new), status, engine_s
+    return targets, len(used_new)
+
+
+def _optimize_group(cluster, group, greedy, new_ffd, offset, time_limit, log):
+    """Keep the greedy assignment on ties or when the solver has no incumbent."""
+    tick = time.perf_counter()
+    result = residual_ilp(cluster, group, new_ffd, greedy, time_limit)
+    wall = time.perf_counter() - tick
+    if result is None:
+        targets, opened, status, engine_s = greedy, None, "NoIncumbent", None
+    else:
+        targets, opened, status, engine_s = result
+    improved = opened is not None and opened < new_ffd
+    if log is not None:
+        log.append(
+            {
+                "group_start": offset,
+                "group_size": len(group),
+                "open_before": cluster.used,
+                "new_ffd": new_ffd,
+                "new_ilp": opened,
+                "status": status,
+                "wall_s": wall,
+                "engine_s": engine_s,
+                "improved": improved,
+            }
+        )
+    return targets if improved else greedy
 
 
 def place_buffered(demand, capacity, order, k, method="ffd", time_limit=10.0, log=None):
-    """Collect ``k`` arrivals, then place them together; earlier jobs stay put.
-
-    method "ffd": largest-first First-Fit within each group.
-    method "ilp": the "ffd" placement unless an ILP opens fewer new machines
-    for that group. With k = 1 both are plain First-Fit. ``log`` (a list)
-    receives one dict per group that needed the ILP.
-    """
+    """Place each group largest first, optionally using an ILP to open fewer machines."""
+    if k < 1 or method not in ("ffd", "ilp"):
+        raise ValueError("Expected a positive group size and method 'ffd' or 'ilp'")
     order = np.asarray(order)
-    cl = Cluster(capacity, len(demand))
+    cluster = Cluster(capacity, len(demand))
     assign = np.empty(len(demand), dtype=np.int64)
-    for s in range(0, len(order), k):
-        jobs = order[s:s + k]
-        trial = cl.copy()
+    for offset in range(0, len(order), k):
+        jobs = order[offset : offset + k]
+        trial = cluster.copy()
         ffd = _ffd_into(trial, demand, jobs)
-        new_ffd = trial.used - cl.used
-        if method == "ilp" and len(jobs) > 1 and new_ffd > _new_machine_bound(cl, demand[jobs]):
-            local = {pos: ffd[j] for pos, j in enumerate(jobs)}
-            open_before = cl.used
-            tick = time.perf_counter()
-            res = residual_ilp(cl, demand[jobs], new_ffd, local, time_limit)
-            wall = time.perf_counter() - tick
-            if res is not None and res[1] < new_ffd:
-                targets, _, status, engine_s = res
-                for pos, dest in sorted(targets.items(), key=lambda p: p[1]):
-                    j = jobs[pos]
-                    while dest >= cl.used:
-                        cl.open()
-                    assign[j] = cl.put(demand[j], dest)
-                improved = True
-            else:
-                status, engine_s = (res[2], res[3]) if res is not None else ("NoIncumbent", None)
-                improved = False
-            if log is not None:
-                log.append(dict(group_start=s, group_size=len(jobs), open_before=open_before,
-                                new_ffd=new_ffd, new_ilp=res[1] if res is not None else None,
-                                status=status, wall_s=wall, engine_s=engine_s, improved=improved))
-            if improved:
-                continue
-        for j, dest in ffd.items():
-            while dest >= cl.used:
-                cl.open()
-            assign[j] = cl.put(demand[j], dest)
+        new_ffd = trial.used - cluster.used
+        targets = {pos: ffd[job] for pos, job in enumerate(jobs)}
+        if method == "ilp" and len(jobs) > 1 and new_ffd > _new_machine_bound(cluster, demand[jobs]):
+            targets = _optimize_group(cluster, demand[jobs], targets, new_ffd, offset, time_limit, log)
+
+        for pos, dest in targets.items():
+            while dest >= cluster.used:
+                cluster.open()
+            job = jobs[pos]
+            assign[job] = cluster.put(demand[job], dest)
     check(assign, demand, capacity)
     return assign

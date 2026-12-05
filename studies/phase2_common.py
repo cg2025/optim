@@ -1,84 +1,120 @@
-"""Workloads, arrival orders and proven minima shared by the Phase 2 studies."""
+"""Shared inputs and reproducible arrival orders for the online placement studies."""
+
 import hashlib
-from pathlib import Path
+import json
 import zlib
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from studies import PROJECT_ROOT
-from placement.data import _make, load_pods, modal_configurations
+from placement.data import (
+    load_pods,
+    modal_configurations,
+    sampled_instances,
+    snapshot_instances,
+)
 from placement.heuristics import size_order
+from studies import PROJECT_ROOT
 
 MINIMA = PROJECT_ROOT / "results" / "stage-1-capped" / "cases.csv"
 OUT = PROJECT_ROOT / "results" / "phase-2"
+ORDER_SEED = 2025
 
 
-def config_value(v):
-    """JSON-friendly argument value; paths inside the repo are stored relative to it."""
-    if isinstance(v, Path):
+def add_workload_args(parser):
+    parser.add_argument("--nodes", nargs="+", default=["V100M16", "P100", "G2"])
+    parser.add_argument("--sizes", type=int, nargs="+", default=[100, 200, 400])
+    parser.add_argument("--draws", type=int, default=100, help="sampled batches per size")
+    parser.add_argument("--snapshots", choices=["peaks", "all", "none"], default="all")
+
+
+def config_value(value):
+    if isinstance(value, Path):
         try:
-            return str(v.resolve().relative_to(PROJECT_ROOT))
+            return str(value.resolve().relative_to(PROJECT_ROOT))
         except ValueError:
-            return str(v)
-    return v
+            return str(value)
+    return value
+
+
+def write_config(args, workloads):
+    config = {key: config_value(value) for key, value in vars(args).items()}
+    config.update(workloads=workloads, order_seed=ORDER_SEED)
+    (args.output / "run_config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+
+def write_machine_info(args, before, after, problems):
+    metadata = {
+        "before": before,
+        "after": after,
+        "quiet_problems": problems,
+        "args": {key: config_value(value) for key, value in vars(args).items()},
+    }
+    (args.output / "machine.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def load_minima():
-    return pd.read_csv(MINIMA).set_index(["node_type", "instance"])
+    return pd.read_csv(MINIMA).set_index(["node_type", "instance"], verify_integrity=True)
 
 
 def workload_specs(minima, nodes, sizes, draws, snapshots="peaks"):
-    """(node, instance, kind, group) for every workload, taken from the minima file
-    so each one has a proven minimum. snapshots: "peaks", "all" or "none"."""
+    """List snapshots in benchmark order, followed by the requested draws."""
     specs = []
     for node in nodes:
-        rows = minima.loc[node].reset_index()
-        snaps = rows[rows.kind == "snapshot"]
-        if snapshots == "peaks":
-            snaps = snaps[snaps.snapshot_group != "arrival_stratum"]
         if snapshots != "none":
-            specs += [(node, r.instance, "snapshot", "peak" if r.snapshot_group != "arrival_stratum" else "other")
-                      for r in snaps.itertuples()]
-        specs += [(node, f"sample_n{n}_s{s}", "sample", f"n{n}") for n in sizes for s in range(draws)]
+            rows = minima.loc[node]
+            for row in rows[rows.kind == "snapshot"].itertuples():
+                group = "other" if row.snapshot_group == "arrival_stratum" else "peak"
+                if snapshots == "all" or group == "peak":
+                    specs.append((node, row.Index, "snapshot", group))
+        for size in sizes:
+            for seed in range(draws):
+                specs.append((node, f"sample_n{size}_s{seed}", "sample", f"n{size}"))
     return specs
 
 
-def build(pods, node_cfg, instance):
-    """Rebuild a workload exactly as the minima study did (same jobs, same order)."""
+def build(pods, node, instance):
+    """Recreate the jobs in the same order as the offline benchmark."""
     if instance.startswith("snapshot_t"):
-        t = int(instance[len("snapshot_t"):])
-        jobs = pods[(pods.creation_time <= t) & (pods.deletion_time > t)]
-    else:
-        n, s = instance[len("sample_n"):].split("_s")
-        jobs = pods.sample(n=int(n), random_state=int(s))
-    return _make(instance, jobs, node_cfg)
+        timestamp = int(instance.removeprefix("snapshot_t"))
+        return snapshot_instances(pods, node, [timestamp])[0]
+    size, seed = instance.removeprefix("sample_n").split("_s")
+    return sampled_instances(pods, node, [int(size)], [int(seed)])[0]
 
 
-def verify(inst, known):
-    digest = hashlib.sha256("\n".join(inst.jobs.name).encode()).hexdigest()
-    if digest != known.jobs_sha256 or len(inst.demand) != known.placed:
-        raise ValueError(f"{inst.name}: jobs differ from the minima file")
+class Workloads:
+    """Load the trace and offline benchmarks once per worker."""
+
+    def __init__(self, nodes):
+        self.pods = load_pods()
+        self.nodes = {node.name: node for node in modal_configurations(nodes)}
+        self.minima = load_minima()
+
+    def get(self, node, instance):
+        workload = build(self.pods, self.nodes[node], instance)
+        known = self.minima.loc[(node, instance)]
+        digest = hashlib.sha256("\n".join(workload.jobs.name).encode()).hexdigest()
+        if digest != known.jobs_sha256 or len(workload.jobs) != known.placed:
+            raise ValueError(f"{node} {instance}: jobs differ from the offline benchmark")
+        if not known.certified:
+            raise ValueError(f"{node} {instance}: offline minimum is unverified")
+        return workload, known
 
 
-def random_orders(instance, n_jobs, count, seed=2025):
-    """The same ``count`` random orders for a workload in every study."""
+def random_orders(instance, n_jobs, count, seed=ORDER_SEED):
+    """Shorter runs use the same prefix of permutations as longer runs."""
     rng = np.random.default_rng([seed, zlib.crc32(instance.encode())])
-    return [rng.permutation(n_jobs) for _ in range(count)]
+    for _ in range(count):
+        yield rng.permutation(n_jobs)
 
 
-def named_orders(inst, kind):
-    """Arrival orders that are not random: the trace order (snapshots only) and largest first."""
-    d, cap = inst.demand, inst.node.capacity
-    orders = {"largest_first": size_order(d, cap)}
+def arrival_orders(workload, kind, count, *, largest_first=False):
+    demand = workload.demand
+    if largest_first:
+        yield "largest_first", -1, size_order(demand, workload.node.capacity)
     if kind == "snapshot":
-        orders["trace"] = np.arange(len(d))  # jobs are listed by creation time
-    return orders
-
-
-def node_configs(names):
-    return {n.name: n for n in modal_configurations(names)}
-
-
-__all__ = ["OUT", "config_value", "load_minima", "workload_specs", "build", "verify", "random_orders",
-           "named_orders", "node_configs", "load_pods"]
+        # The trace is sorted by creation time.
+        yield "trace", -1, np.arange(len(demand))
+    for index, order in enumerate(random_orders(workload.name, len(demand), count)):
+        yield "random", index, order
