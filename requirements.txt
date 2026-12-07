@@ -4,3 +4,4 @@ pulp==2.9.0   # PuLP 4.x has a different API
 highspy
 matplotlib
 tabulate
+pillow

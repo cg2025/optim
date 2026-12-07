@@ -1,0 +1,57 @@
+{
+  "nodes": [
+    "V100M16",
+    "P100",
+    "G2",
+    "V100M32",
+    "G3",
+    "T4",
+    "A10"
+  ],
+  "draws": 100,
+  "requested": 400,
+  "k": [
+    1,
+    2,
+    5,
+    10,
+    20,
+    40,
+    80,
+    160,
+    240,
+    320,
+    400
+  ],
+  "m": [
+    0,
+    1,
+    4,
+    9,
+    19,
+    39,
+    79,
+    159,
+    239,
+    319,
+    399,
+    480
+  ],
+  "idle": null,
+  "idle_policies": [],
+  "gap_seconds": 1826.6686960215206,
+  "clock_seed": 657,
+  "tie_break": {
+    "V100M16": "best_fit_arrival",
+    "P100": "best_fit_decreasing",
+    "G2": "best_fit_decreasing",
+    "V100M32": "best_fit_decreasing",
+    "G3": "best_fit_decreasing",
+    "T4": "best_fit_decreasing",
+    "A10": "best_fit_decreasing"
+  },
+  "numpy": "2.5.5",
+  "pandas": "3.1.2",
+  "highs": "1.16.1",
+  "sensitivity_idle": 6.907755278982137
+}
